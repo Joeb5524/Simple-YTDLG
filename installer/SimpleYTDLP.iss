@@ -3,7 +3,7 @@
 #define AppPublisher "SimpleYTDLP"
 
 #ifndef AppVersion
-  #define AppVersion "1.1"
+  #define AppVersion "1.2"
 #endif
 
 #ifndef SourceDir

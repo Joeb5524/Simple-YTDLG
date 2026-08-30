@@ -22,6 +22,7 @@ import os
 import platform
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -38,7 +39,7 @@ from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "SimpleYTDLP"
 APP_DISPLAY_NAME = "Simple Video Downloader"
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 APP_RELEASES_URL = "https://github.com/Joeb5524/Simple-YTDLG/releases/latest"
 APP_RELEASES_API_URL = "https://api.github.com/repos/Joeb5524/Simple-YTDLG/releases/latest"
 
@@ -68,6 +69,7 @@ class AppPaths:
         self.config_dir = self._config_folder()
         self.settings_file = self.config_dir / "settings.json"
         self.history_file = self.config_dir / "history.json"
+        self.downloader_dir = self.config_dir / "downloader"
         self.config_dir.mkdir(parents=True, exist_ok=True)
 
     def _downloads_folder(self) -> Path:
@@ -572,14 +574,53 @@ class SimpleYTDLPApp(tk.Tk):
     # ------------------------------------------------------------------
     # Downloader command construction
     # ------------------------------------------------------------------
-    def find_yt_dlp(self) -> Optional[Path | str]:
-        bundled = resource_path("vendor", "yt-dlp.exe")
-        if bundled.exists():
-            return bundled
-        bundled_no_ext = resource_path("vendor", "yt-dlp")
-        if bundled_no_ext.exists():
-            return bundled_no_ext
+    def bundled_yt_dlp(self) -> Optional[Path]:
+        """Return the read-only copy shipped with the application, if present."""
+        for name in ("yt-dlp.exe", "yt-dlp"):
+            candidate = resource_path("vendor", name)
+            if candidate.exists():
+                return candidate
         return None
+
+    def managed_yt_dlp(self) -> Path:
+        """Return the user-writable downloader path used for in-app updates."""
+        name = "yt-dlp.exe" if platform.system() == "Windows" else "yt-dlp"
+        return self.paths.downloader_dir / name
+
+    def find_yt_dlp(self) -> Optional[Path | str]:
+        managed = self.managed_yt_dlp()
+        if managed.exists():
+            return managed
+        return self.bundled_yt_dlp()
+
+    def update_downloader_engine(self) -> tuple[subprocess.CompletedProcess[str], Path]:
+        """Update a writable per-user copy of yt-dlp.
+
+        Installations normally live under Program Files, where a non-admin process
+        cannot replace the bundled executable.  Seeding the updater in LocalAppData
+        allows both explicit and automatic updates to work for normal users.
+        """
+        managed = self.managed_yt_dlp()
+        managed.parent.mkdir(parents=True, exist_ok=True)
+
+        if not managed.exists():
+            bundled = self.bundled_yt_dlp()
+            if bundled is None:
+                raise FileNotFoundError(
+                    "The bundled downloader was not found. Reinstall SimpleYTDLP."
+                )
+            shutil.copy2(bundled, managed)
+
+        result = subprocess.run(
+            [str(managed), "-U"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            startupinfo=hide_console_startupinfo(),
+            timeout=120,
+        )
+        return result, managed
 
     def find_ffmpeg_dir(self) -> Optional[Path]:
         bundled_ffmpeg = resource_path("vendor", "ffmpeg.exe")
@@ -598,6 +639,7 @@ class SimpleYTDLPApp(tk.Tk):
         output_template = str(save_dir / "%(title).150B [%(id)s].%(ext)s")
         command = [
             str(yt_dlp),
+            "--ignore-config",
             "--newline",
             "--no-playlist",
             "--windows-filenames",
@@ -633,8 +675,21 @@ class SimpleYTDLPApp(tk.Tk):
                 )
             command.extend(["--merge-output-format", "mp4"])
 
-        command.append(job.url)
+        command.extend(["--", job.url])
         return command
+
+    @staticmethod
+    def should_update_and_retry(output: str) -> bool:
+        lowered = output.lower()
+        return "http error 403" in lowered and "unable to download" in lowered
+
+    @staticmethod
+    def summarize_downloader_error(output: str) -> str:
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        for line in reversed(lines):
+            if line.startswith("ERROR:"):
+                return line[:500]
+        return "The downloader stopped before it could save the file."
 
     # ------------------------------------------------------------------
     # Download handling
@@ -713,6 +768,7 @@ class SimpleYTDLPApp(tk.Tk):
 
     def download_worker(self, save_dir: Path) -> None:
         completed = 0
+        failures: list[str] = []
         for index, job in enumerate(self.jobs):
             if self.cancel_requested:
                 job.status = "Cancelled"
@@ -726,27 +782,52 @@ class SimpleYTDLPApp(tk.Tk):
             self.message_queue.put(("progress", 0.0))
 
             try:
-                command = self.build_command(job, save_dir)
-                self.message_queue.put(("log", "> " + self.safe_command_for_log(command)))
-                self.current_process = subprocess.Popen(
-                    command,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    startupinfo=hide_console_startupinfo(),
-                    bufsize=1,
-                )
+                process_output = ""
+                return_code = 1
+                for attempt in range(2):
+                    command = self.build_command(job, save_dir)
+                    self.message_queue.put(("log", "> " + self.safe_command_for_log(command)))
+                    self.current_process = subprocess.Popen(
+                        command,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        startupinfo=hide_console_startupinfo(),
+                        bufsize=1,
+                    )
 
-                assert self.current_process.stdout is not None
-                for line in self.current_process.stdout:
-                    self.handle_process_output(line, index)
-                    if self.cancel_requested and self.current_process.poll() is None:
-                        self.current_process.terminate()
+                    output_lines: list[str] = []
+                    assert self.current_process.stdout is not None
+                    for line in self.current_process.stdout:
+                        output_lines.append(line)
+                        self.handle_process_output(line, index)
+                        if self.cancel_requested and self.current_process.poll() is None:
+                            self.current_process.terminate()
 
-                return_code = self.current_process.wait()
-                self.current_process = None
+                    return_code = self.current_process.wait()
+                    self.current_process = None
+                    process_output = "".join(output_lines)
+
+                    if self.cancel_requested or return_code == 0:
+                        break
+
+                    if attempt == 0 and self.should_update_and_retry(process_output):
+                        self.message_queue.put(
+                            ("status", "Refreshing the downloader and retrying this file...")
+                        )
+                        self.message_queue.put(
+                            ("log", "The media server rejected the bundled downloader. Updating it and retrying once.")
+                        )
+                        update_result, updated_path = self.update_downloader_engine()
+                        update_output = (update_result.stdout or "") + (update_result.stderr or "")
+                        self.message_queue.put(("log", update_output.strip() or f"Updated {updated_path}"))
+                        if update_result.returncode == 0:
+                            self.current_file_path = None
+                            self.message_queue.put(("progress", 0.0))
+                            continue
+                    break
 
                 if self.cancel_requested:
                     job.status = "Cancelled"
@@ -762,20 +843,25 @@ class SimpleYTDLPApp(tk.Tk):
                         self.message_queue.put(("last_file", str(self.last_completed_file)))
                 else:
                     job.status = "Failed"
+                    failures.append(self.summarize_downloader_error(process_output))
 
                 self.message_queue.put(("queue", index))
             except Exception as exc:
                 job.status = "Failed"
+                failures.append(str(exc))
                 self.message_queue.put(("queue", index))
                 self.message_queue.put(("log", f"ERROR: {exc}"))
 
         if self.cancel_requested:
             self.message_queue.put(("done", "Downloads cancelled."))
         else:
+            result_message = f"Download complete. {completed} of {len(self.jobs)} file(s) saved to {save_dir}."
+            if failures:
+                result_message += f"\n\nReason: {failures[0]}"
             self.message_queue.put(
                 (
                     "done",
-                    f"Download complete. {completed} of {len(self.jobs)} file(s) saved to {save_dir}.",
+                    result_message,
                 )
             )
 
@@ -835,6 +921,8 @@ class SimpleYTDLPApp(tk.Tk):
                     self.open_file_button.configure(state="normal")
                 elif kind == "info":
                     messagebox.showinfo(APP_DISPLAY_NAME, str(payload))
+                elif kind == "error":
+                    messagebox.showerror(APP_DISPLAY_NAME, str(payload))
                 elif kind == "app_update_result":
                     self.check_app_button.configure(state="normal")
                     self.handle_app_update_result(payload)
@@ -917,8 +1005,7 @@ class SimpleYTDLPApp(tk.Tk):
         messagebox.showinfo(APP_DISPLAY_NAME, f"You are up to date.\n\nInstalled version: {APP_VERSION}")
 
     def check_update_downloader(self) -> None:
-        yt_dlp = self.find_yt_dlp()
-        if yt_dlp is None:
+        if self.find_yt_dlp() is None:
             messagebox.showerror(
                 APP_DISPLAY_NAME,
                 "The bundled downloader was not found. Reinstall SimpleYTDLP or rebuild after running scripts\\get_dependencies.ps1.",
@@ -926,27 +1013,21 @@ class SimpleYTDLPApp(tk.Tk):
             return
 
         def update() -> None:
-            self.message_queue.put(("log", f"Checking downloader: {yt_dlp}"))
+            self.message_queue.put(("log", "Checking for a downloader update..."))
             try:
-                result = subprocess.run(
-                    [str(yt_dlp), "-U"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    startupinfo=hide_console_startupinfo(),
-                    timeout=120,
-                )
+                result, yt_dlp = self.update_downloader_engine()
                 output = (result.stdout or "") + (result.stderr or "")
                 self.message_queue.put(("log", output.strip() or "No updater output."))
                 if result.returncode == 0:
                     self.message_queue.put(("status", "Downloader check complete."))
-                    self.message_queue.put(("info", "Downloader check complete."))
+                    self.message_queue.put(("info", f"Downloader check complete.\n\nUsing: {yt_dlp}"))
                 else:
                     self.message_queue.put(("status", "Downloader update failed. See Details."))
+                    self.message_queue.put(("error", "Downloader update failed. Open Details for the error."))
             except Exception as exc:
                 self.message_queue.put(("log", f"Updater error: {exc}"))
                 self.message_queue.put(("status", "Downloader update failed. See Details."))
+                self.message_queue.put(("error", f"Downloader update failed:\n\n{exc}"))
 
         threading.Thread(target=update, daemon=True).start()
 
