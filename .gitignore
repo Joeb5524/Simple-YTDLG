@@ -19,6 +19,7 @@ installer/Output/
 
 # Bundled runtime dependencies created by scripts/get_dependencies.ps1
 vendor/yt-dlp.exe
+vendor/deno.exe
 vendor/ffmpeg.exe
 vendor/ffprobe.exe
 vendor/*.dll

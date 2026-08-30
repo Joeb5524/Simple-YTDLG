@@ -78,6 +78,27 @@ Invoke-WebRequest `
     -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" `
     -OutFile (Join-Path $Vendor "yt-dlp.exe")
 
+Write-Host "Downloading Deno JavaScript runtime..."
+$DenoZipPath = Join-Path ([System.IO.Path]::GetTempPath()) "SimpleYTDLP-deno.zip"
+$DenoTempDir = Join-Path ([System.IO.Path]::GetTempPath()) "SimpleYTDLP-deno"
+
+Remove-Item -Recurse -Force $DenoTempDir -ErrorAction SilentlyContinue
+Remove-Item -Force $DenoZipPath -ErrorAction SilentlyContinue
+
+Invoke-WebRequest `
+    -Uri "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" `
+    -OutFile $DenoZipPath
+
+Expand-Archive -Path $DenoZipPath -DestinationPath $DenoTempDir -Force
+$Deno = Get-ChildItem -Path $DenoTempDir -Recurse -Filter "deno.exe" | Select-Object -First 1
+if (-not $Deno) {
+    throw "Could not find deno.exe in the downloaded Deno archive."
+}
+
+Copy-Item $Deno.FullName (Join-Path $Vendor "deno.exe") -Force
+Remove-Item -Recurse -Force $DenoTempDir -ErrorAction SilentlyContinue
+Remove-Item -Force $DenoZipPath -ErrorAction SilentlyContinue
+
 Write-Host "Downloading FFmpeg tools..."
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) "SimpleYTDLP-ffmpeg"
 $ZipPath = Join-Path ([System.IO.Path]::GetTempPath()) "SimpleYTDLP-ffmpeg.zip"

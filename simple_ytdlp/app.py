@@ -39,7 +39,7 @@ from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "SimpleYTDLP"
 APP_DISPLAY_NAME = "Simple Video Downloader"
-APP_VERSION = "1.2"
+APP_VERSION = "1.2.1"
 APP_RELEASES_URL = "https://github.com/Joeb5524/Simple-YTDLG/releases/latest"
 APP_RELEASES_API_URL = "https://api.github.com/repos/Joeb5524/Simple-YTDLG/releases/latest"
 
@@ -629,6 +629,10 @@ class SimpleYTDLPApp(tk.Tk):
             return bundled_ffmpeg.parent
         return None
 
+    def find_deno(self) -> Optional[Path]:
+        bundled_deno = resource_path("vendor", "deno.exe")
+        return bundled_deno if bundled_deno.exists() else None
+
     def build_command(self, job: DownloadJob, save_dir: Path) -> list[str]:
         yt_dlp = self.find_yt_dlp()
         if yt_dlp is None:
@@ -650,6 +654,10 @@ class SimpleYTDLPApp(tk.Tk):
             "-o",
             output_template,
         ]
+
+        deno = self.find_deno()
+        if deno:
+            command.extend(["--js-runtimes", f"deno:{deno}"])
 
         ffmpeg_dir = self.find_ffmpeg_dir()
         if ffmpeg_dir:

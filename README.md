@@ -34,12 +34,12 @@ Install Python 3.11 or newer on Windows, then run these two scripts from the rep
 .\scripts\install_gui.ps1
 ```
 
-`get_dependencies.ps1` prepares the Python build environment, downloads `yt-dlp.exe`, downloads FFmpeg and FFprobe, and makes sure Inno Setup 6 is available.
+`get_dependencies.ps1` prepares the Python build environment, downloads `yt-dlp.exe`, Deno, FFmpeg, and FFprobe, and makes sure Inno Setup 6 is available.
 
 `install_gui.ps1` builds the GUI setup file and launches it. The setup file is created here:
 
 ```text
-installer\output\SimpleYTDLP_Setup_1.2.exe
+installer\output\SimpleYTDLP_Setup_1.2.1.exe
 ```
 
 The installer supports normal Windows install, upgrade, and uninstall behavior, including Add/Remove Programs, Start Menu shortcuts, an optional desktop shortcut, and launching the app after setup.
@@ -72,6 +72,11 @@ SimpleYTDLP/
 
 ## Release notes
 
+### 1.2.1
+
+- Bundles and explicitly configures the Deno JavaScript runtime required for reliable YouTube extraction.
+- Removes yt-dlp's "No supported JavaScript runtime" warning.
+
 ### 1.2
 
 - Automatically updates and retries when an outdated downloader receives an HTTP 403 response.
@@ -79,7 +84,7 @@ SimpleYTDLP/
 - Shows the underlying downloader error when a file cannot be saved.
 - Isolates downloads from unrelated system-wide `yt-dlp` configuration.
 
-If you distribute `yt-dlp.exe`, `ffmpeg.exe`, or `ffprobe.exe` with the app, include the required third-party licences and notices with the release. Start with [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+If you distribute `yt-dlp.exe`, `deno.exe`, `ffmpeg.exe`, or `ffprobe.exe` with the app, include the required third-party licences and notices with the release. Start with [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Legal reminder
 

@@ -34,6 +34,10 @@ function Ensure-Dependencies {
         $Missing += "yt-dlp.exe"
     }
 
+    if (-not (Test-Path "vendor\deno.exe")) {
+        $Missing += "Deno JavaScript runtime"
+    }
+
     if (-not (Test-Path "vendor\ffmpeg.exe") -or -not (Test-Path "vendor\ffprobe.exe")) {
         $Missing += "FFmpeg tools"
     }

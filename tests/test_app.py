@@ -23,6 +23,7 @@ class DownloaderTests(unittest.TestCase):
             with (
                 patch.object(app, "find_yt_dlp", return_value=downloader),
                 patch.object(app, "find_ffmpeg_dir", return_value=None),
+                patch.object(app, "find_deno", return_value=None),
             ):
                 command = app.build_command(
                     DownloadJob("https://www.youtube.com/watch?v=NIsGNDjijvI", "video", "best"),
@@ -31,6 +32,26 @@ class DownloaderTests(unittest.TestCase):
 
             self.assertIn("--ignore-config", command)
             self.assertEqual(command[-2:], ["--", "https://www.youtube.com/watch?v=NIsGNDjijvI"])
+
+    def test_build_command_configures_bundled_deno(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = self.make_app(root)
+            downloader = root / "yt-dlp.exe"
+            deno = root / "deno.exe"
+
+            with (
+                patch.object(app, "find_yt_dlp", return_value=downloader),
+                patch.object(app, "find_ffmpeg_dir", return_value=None),
+                patch.object(app, "find_deno", return_value=deno),
+            ):
+                command = app.build_command(
+                    DownloadJob("https://www.youtube.com/watch?v=test", "video", "best"),
+                    root,
+                )
+
+            option_index = command.index("--js-runtimes")
+            self.assertEqual(command[option_index + 1], f"deno:{deno}")
 
     def test_403_download_failure_triggers_update_retry(self) -> None:
         output = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
