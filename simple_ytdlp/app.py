@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import urllib.error
 import urllib.request
 import webbrowser
@@ -105,6 +106,46 @@ def hide_console_startupinfo() -> Optional[subprocess.STARTUPINFO]:
     return startupinfo
 
 
+def check_folder_writable(folder: Path) -> None:
+    """Raise OSError if a file cannot be created in folder.
+
+    Actually creating a file is the only reliable check on Windows. tempfile is
+    avoided because it can retry for a very long time when access is denied.
+    """
+    probe = folder / f".{APP_NAME}-{uuid.uuid4().hex}.tmp"
+    with probe.open("x"):
+        pass
+    probe.unlink()
+
+
+def stop_process_tree(process: subprocess.Popen[str]) -> None:
+    """Stop a process and everything it started.
+
+    yt-dlp.exe is a one-file build: the process we launch is only a bootstrapper
+    that runs the real downloader as a child. On Windows, terminating the parent
+    leaves that child downloading, so the whole tree has to be stopped.
+    """
+    if process.poll() is not None:
+        return
+    if platform.system() == "Windows":
+        try:
+            result = subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                startupinfo=hide_console_startupinfo(),
+                timeout=10,
+            )
+            if result.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        process.terminate()
+    except OSError:
+        pass
+
+
 class SimpleYTDLPApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -157,7 +198,10 @@ class SimpleYTDLPApp(tk.Tk):
                 "dark_mode": self.dark_mode_var.get() if hasattr(self, "dark_mode_var") else False,
             }
         )
-        self.paths.settings_file.write_text(json.dumps(self.settings, indent=2), encoding="utf-8")
+        try:
+            self.paths.settings_file.write_text(json.dumps(self.settings, indent=2), encoding="utf-8")
+        except OSError:
+            pass  # Not being able to remember settings should never block a download.
 
     def load_history(self) -> list[dict]:
         try:
@@ -589,9 +633,22 @@ class SimpleYTDLPApp(tk.Tk):
 
     def find_yt_dlp(self) -> Optional[Path | str]:
         managed = self.managed_yt_dlp()
-        if managed.exists():
+        bundled = self.bundled_yt_dlp()
+        if managed.exists() and not self.is_newer_file(bundled, managed):
             return managed
-        return self.bundled_yt_dlp()
+        return bundled
+
+    @staticmethod
+    def is_newer_file(candidate: Optional[Path], current: Path) -> bool:
+        """Compare modified times, which show when each downloader was fetched.
+
+        The bundled copy keeps its build-time date, seeding keeps that date too, and
+        an in-app update writes a new file, so the later date is the later version.
+        """
+        try:
+            return candidate is not None and candidate.stat().st_mtime > current.stat().st_mtime
+        except OSError:
+            return False
 
     def update_downloader_engine(self) -> tuple[subprocess.CompletedProcess[str], Path]:
         """Update a writable per-user copy of yt-dlp.
@@ -603,8 +660,8 @@ class SimpleYTDLPApp(tk.Tk):
         managed = self.managed_yt_dlp()
         managed.parent.mkdir(parents=True, exist_ok=True)
 
-        if not managed.exists():
-            bundled = self.bundled_yt_dlp()
+        bundled = self.bundled_yt_dlp()
+        if not managed.exists() or self.is_newer_file(bundled, managed):
             if bundled is None:
                 raise FileNotFoundError(
                     "The bundled downloader was not found. Reinstall SimpleYTDLP."
@@ -640,10 +697,20 @@ class SimpleYTDLPApp(tk.Tk):
                 "The bundled downloader was not found. Reinstall SimpleYTDLP or rebuild after running scripts\\get_dependencies.ps1."
             )
 
-        output_template = str(save_dir / "%(title).150B [%(id)s].%(ext)s")
+        # Each type and quality needs its own file name. Otherwise yt-dlp finds the
+        # other version already in the folder and reuses it instead of downloading,
+        # and an audio job would then delete the saved video after converting it.
+        suffix = " (audio)" if job.mode == "audio" else ""
+        if job.quality == "small":
+            suffix += " (smaller)"
+        output_template = str(save_dir / f"%(title).150B [%(id)s]{suffix}.%(ext)s")
         command = [
             str(yt_dlp),
             "--ignore-config",
+            # Match how download_worker decodes the output, so that file paths
+            # containing accented characters are read back correctly.
+            "--encoding",
+            "utf-8",
             "--newline",
             "--no-playlist",
             "--windows-filenames",
@@ -696,8 +763,28 @@ class SimpleYTDLPApp(tk.Tk):
         lines = [line.strip() for line in output.splitlines() if line.strip()]
         for line in reversed(lines):
             if line.startswith("ERROR:"):
+                if "[errno 13]" in line.lower():
+                    return (
+                        "Windows blocked the downloader from saving the file. Try a different save folder, "
+                        "and close the file if it is already open. Antivirus software can also cause this."
+                        f"\n\nDetails: {line[:500]}"
+                    )
                 return line[:500]
         return "The downloader stopped before it could save the file."
+
+    @staticmethod
+    def summarize_results(completed: int, failures: list[str], save_dir: Path) -> tuple[str, str]:
+        """Return the outcome ("success", "partial" or "failed") and a message for the user."""
+        total = completed + len(failures)
+        if not failures:
+            return "success", f"Download complete. {completed} of {total} file(s) saved to {save_dir}."
+        if completed:
+            outcome = "partial"
+            message = f"Only {completed} of {total} file(s) were saved to {save_dir}. {len(failures)} failed."
+        else:
+            outcome = "failed"
+            message = "Download failed. No files were saved."
+        return outcome, f"{message}\n\nReason: {failures[0]}"
 
     # ------------------------------------------------------------------
     # Download handling
@@ -721,6 +808,15 @@ class SimpleYTDLPApp(tk.Tk):
             save_dir.mkdir(parents=True, exist_ok=True)
         except Exception as exc:
             messagebox.showerror(APP_DISPLAY_NAME, f"Could not use this save folder:\n\n{save_dir}\n\n{exc}")
+            return
+        try:
+            check_folder_writable(save_dir)
+        except OSError as exc:
+            messagebox.showerror(
+                APP_DISPLAY_NAME,
+                f"Windows will not let this app save files in:\n\n{save_dir}\n\n"
+                f"Press Browse and choose a different folder, then try again.\n\nDetails: {exc}",
+            )
             return
 
         yt_dlp = self.find_yt_dlp()
@@ -811,8 +907,8 @@ class SimpleYTDLPApp(tk.Tk):
                     for line in self.current_process.stdout:
                         output_lines.append(line)
                         self.handle_process_output(line, index)
-                        if self.cancel_requested and self.current_process.poll() is None:
-                            self.current_process.terminate()
+                        if self.cancel_requested:
+                            stop_process_tree(self.current_process)
 
                     return_code = self.current_process.wait()
                     self.current_process = None
@@ -844,8 +940,12 @@ class SimpleYTDLPApp(tk.Tk):
                         job.file_path = str(self.current_file_path)
                     job.status = "Complete"
                     completed += 1
-                    self.append_history(job)
-                    self.message_queue.put(("history", None))
+                    try:
+                        self.append_history(job)
+                        self.message_queue.put(("history", None))
+                    except OSError as exc:
+                        # The file itself was saved, so this is not a failed download.
+                        self.message_queue.put(("log", f"Could not update the download history: {exc}"))
                     if job.file_path:
                         self.last_completed_file = Path(job.file_path)
                         self.message_queue.put(("last_file", str(self.last_completed_file)))
@@ -861,17 +961,9 @@ class SimpleYTDLPApp(tk.Tk):
                 self.message_queue.put(("log", f"ERROR: {exc}"))
 
         if self.cancel_requested:
-            self.message_queue.put(("done", "Downloads cancelled."))
+            self.message_queue.put(("done", ("cancelled", "Downloads cancelled.")))
         else:
-            result_message = f"Download complete. {completed} of {len(self.jobs)} file(s) saved to {save_dir}."
-            if failures:
-                result_message += f"\n\nReason: {failures[0]}"
-            self.message_queue.put(
-                (
-                    "done",
-                    result_message,
-                )
-            )
+            self.message_queue.put(("done", self.summarize_results(completed, failures, save_dir)))
 
     def handle_process_output(self, line: str, index: int) -> None:
         line = line.rstrip("\n")
@@ -939,10 +1031,14 @@ class SimpleYTDLPApp(tk.Tk):
                     self.status_var.set("Could not check for app updates.")
                     messagebox.showerror(APP_DISPLAY_NAME, f"Could not check for app updates:\n\n{payload}")
                 elif kind == "done":
+                    outcome, message = payload
                     self.set_running(False)
-                    self.progress_var.set(100 if not self.cancel_requested else 0)
-                    self.status_var.set(str(payload))
-                    messagebox.showinfo(APP_DISPLAY_NAME, str(payload))
+                    self.progress_var.set(100 if outcome in ("success", "partial") else 0)
+                    self.status_var.set(message.splitlines()[0])
+                    show = {"partial": messagebox.showwarning, "failed": messagebox.showerror}.get(
+                        outcome, messagebox.showinfo
+                    )
+                    show(APP_DISPLAY_NAME, message)
         except queue.Empty:
             pass
         self.after(100, self.process_queue)
@@ -954,11 +1050,9 @@ class SimpleYTDLPApp(tk.Tk):
             return
         self.cancel_requested = True
         self.status_var.set("Cancelling download...")
-        if self.current_process and self.current_process.poll() is None:
-            try:
-                self.current_process.terminate()
-            except Exception:
-                pass
+        process = self.current_process
+        if process:
+            stop_process_tree(process)
 
     # ------------------------------------------------------------------
     # Buttons and helpers
@@ -1079,11 +1173,9 @@ class SimpleYTDLPApp(tk.Tk):
             ):
                 return
             self.cancel_requested = True
-            if self.current_process and self.current_process.poll() is None:
-                try:
-                    self.current_process.terminate()
-                except Exception:
-                    pass
+            process = self.current_process
+            if process:
+                stop_process_tree(process)
         self.save_settings()
         self.destroy()
 
