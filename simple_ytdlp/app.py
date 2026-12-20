@@ -40,7 +40,7 @@ from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "SimpleYTDLP"
 APP_DISPLAY_NAME = "Simple Video Downloader"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 APP_RELEASES_URL = "https://github.com/Joeb5524/Simple-YTDLG/releases/latest"
 APP_RELEASES_API_URL = "https://api.github.com/repos/Joeb5524/Simple-YTDLG/releases/latest"
 
