@@ -17,6 +17,7 @@ or have permission to save.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import platform
@@ -31,21 +32,31 @@ import uuid
 import urllib.error
 import urllib.request
 import webbrowser
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
+
+from .theme import FONT, FONT_LOG, FONT_SMALL, Theme
 
 APP_NAME = "SimpleYTDLP"
 APP_DISPLAY_NAME = "Simple Video Downloader"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.3.0"
 APP_RELEASES_URL = "https://github.com/Joeb5524/Simple-YTDLG/releases/latest"
 APP_RELEASES_API_URL = "https://api.github.com/repos/Joeb5524/Simple-YTDLG/releases/latest"
 
-URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
-PERCENT_RE = re.compile(r"\[download\]\s+(\d{1,3}(?:\.\d+)?)%")
+# Smallest window that shows everything, in pixels at 100% display scaling.
+MIN_WIDTH = 900
+MIN_HEIGHT = 680
+
+# A link stops at whitespace, or at commas and semicolons that only separate links.
+URL_RE = re.compile(r"https?://\S+?(?=[,;]+https?://|[,;]*(?:\s|$))", re.IGNORECASE)
+PROGRESS_RE = re.compile(r"\[download\]\s+(\d{1,3}(?:\.\d+)?)%(?:.*\bETA\s+([\d:]+))?")
+TITLE_RE = re.compile(r"^VIDEO_TITLE:(.+)$")
 DESTINATION_RE = re.compile(r"Destination:\s+(.+)$")
 MERGE_RE = re.compile(r"Merging formats into\s+\"(.+?)\"")
 MOVE_RE = re.compile(r"Moving file\s+\"(.+?)\"\s+to\s+\"(.+?)\"")
@@ -59,6 +70,7 @@ class DownloadJob:
     quality: str
     status: str = "Waiting"
     file_path: str = ""
+    title: str = ""
 
 
 class AppPaths:
@@ -146,6 +158,90 @@ def stop_process_tree(process: subprocess.Popen[str]) -> None:
         pass
 
 
+def enable_dpi_awareness() -> None:
+    """Ask Windows for sharp text instead of a stretched, blurry window."""
+    if platform.system() == "Windows":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except (AttributeError, OSError):
+            pass
+
+
+def set_dark_title_bar(window: tk.Tk, dark: bool) -> None:
+    if platform.system() != "Windows":
+        return
+    try:
+        window.update_idletasks()
+        value = ctypes.c_int(int(dark))
+        use_immersive_dark_mode = 20
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(int(window.wm_frame(), 16)), use_immersive_dark_mode, ctypes.byref(value), 4
+        )
+    except (AttributeError, OSError, ValueError):
+        pass  # Older Windows versions simply keep the light title bar.
+
+
+def friendly_name(file_path: str) -> str:
+    """Turn 'My_video [abc123] (audio).mp3' into 'My video (audio)'."""
+    stem = Path(file_path).stem
+    name = re.sub(r" \[[^\[\]]*\](?=(?: \((?:audio|smaller)\))*$)", "", stem)
+    return name.replace("_", " ").strip() or stem
+
+
+def download_label(title: str, file_path: str) -> str:
+    """Prefer the real title, because file names lose apostrophes and accents."""
+    if not title:
+        return friendly_name(file_path)
+    return title + "".join(re.findall(r" \((?:audio|smaller)\)(?=(?: \(smaller\))?$)", Path(file_path).stem))
+
+
+def shorten_to_width(text: str, font: tkfont.Font, width: int, middle: bool = False) -> str:
+    """Shorten text with an ellipsis, at the end or in the middle, to fit width pixels."""
+    if width <= 1 or font.measure(text) <= width:
+        return text
+    low, high = 1, len(text)
+    best = "\u2026"
+    while low <= high:
+        keep = (low + high) // 2
+        head = keep // 2 if middle else keep
+        tail = text[len(text) - (keep - head) :] if keep > head else ""
+        candidate = f"{text[:head].rstrip()}\u2026{tail}"
+        if font.measure(candidate) <= width:
+            best, low = candidate, keep + 1
+        else:
+            high = keep - 1
+    return best
+
+
+def friendly_date(timestamp: str, today: Optional[date] = None) -> str:
+    try:
+        day = datetime.strptime(timestamp, "%Y-%m-%d %H:%M:%S").date()
+    except ValueError:
+        return ""
+    today = today or date.today()
+    if day == today:
+        return "Today"
+    if (today - day).days == 1:
+        return "Yesterday"
+    return f"{day.day} {day:%b}" if day.year == today.year else f"{day.day} {day:%b %Y}"
+
+
+def friendly_eta(eta: str) -> str:
+    """Turn yt-dlp's '01:05' into 'about 2 minutes left'."""
+    seconds = 0
+    for part in eta.split(":"):
+        if not part.isdigit():
+            return ""
+        seconds = seconds * 60 + int(part)
+    if seconds < 60:
+        return "less than a minute left"
+    minutes = -(-seconds // 60)
+    if minutes < 60:
+        return f"about {minutes} minute{'s' if minutes != 1 else ''} left"
+    hours = round(minutes / 60)
+    return f"about {hours} hour{'s' if hours != 1 else ''} left"
+
+
 class SimpleYTDLPApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -158,13 +254,17 @@ class SimpleYTDLPApp(tk.Tk):
         self.cancel_requested = False
         self.current_file_path: Optional[Path] = None
         self.last_completed_file: Optional[Path] = None
-        self.details_visible = False
+        self.row_paths: dict[str, Path] = {}
+        self.row_labels: dict[str, str] = {}
+        self.progress_index = -1
+        self.progress_peak = 0.0
 
         self.title(f"{APP_DISPLAY_NAME} {APP_VERSION}")
         self.configure_window_size()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        self.setup_style()
+        self.theme = Theme(self, self.scale)
+        self.theme.apply(bool(self.settings.get("dark_mode", False)))
         self.build_ui()
         self.after(100, self.process_queue)
         self.after(300, self.offer_clipboard_url)
@@ -194,8 +294,8 @@ class SimpleYTDLPApp(tk.Tk):
                 "save_dir": self.save_dir_var.get(),
                 "mode": self.mode_var.get(),
                 "quality": self.quality_var.get(),
-                "show_details": self.details_visible,
-                "dark_mode": self.dark_mode_var.get() if hasattr(self, "dark_mode_var") else False,
+                "show_details": self.details_var.get(),
+                "dark_mode": self.dark_mode_var.get(),
             }
         )
         try:
@@ -207,7 +307,8 @@ class SimpleYTDLPApp(tk.Tk):
         try:
             if self.paths.history_file.exists():
                 data = json.loads(self.paths.history_file.read_text(encoding="utf-8"))
-                return data if isinstance(data, list) else []
+                if isinstance(data, list):
+                    return [entry for entry in data if isinstance(entry, dict)]
         except Exception:
             pass
         return []
@@ -221,6 +322,7 @@ class SimpleYTDLPApp(tk.Tk):
                 "mode": job.mode,
                 "quality": job.quality,
                 "file_path": job.file_path,
+                "title": job.title,
                 "downloaded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             },
         )
@@ -231,389 +333,497 @@ class SimpleYTDLPApp(tk.Tk):
     # UI
     # ------------------------------------------------------------------
     def configure_window_size(self) -> None:
-        screen_width = self.winfo_screenwidth()
-        screen_height = self.winfo_screenheight()
-        width = min(950, max(760, screen_width - 80))
-        height = min(720, max(540, screen_height - 120))
-        self.minsize(760, 540)
+        screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()
+        # Follow the Windows display scaling, but never so far that the window
+        # stops fitting on the screen: everything must stay visible.
+        self.scale = min(
+            self.winfo_fpixels("1i") / 96,
+            (screen_width - 20) / MIN_WIDTH,
+            (screen_height - 90) / MIN_HEIGHT,
+        )
+        self.tk.call("tk", "scaling", self.scale * 96 / 72)
+        min_width, min_height = int(MIN_WIDTH * self.scale), int(MIN_HEIGHT * self.scale)
+        width = max(min_width, min(int(1080 * self.scale), screen_width - 80))
+        height = max(min_height, min(int(740 * self.scale), screen_height - 120))
+        self.minsize(min_width, min_height)
         self.geometry(f"{width}x{height}")
-
-    def dark_mode_enabled(self) -> bool:
-        if hasattr(self, "dark_mode_var"):
-            return bool(self.dark_mode_var.get())
-        return bool(self.settings.get("dark_mode", False))
-
-    def theme_colors(self) -> dict[str, str]:
-        if self.dark_mode_enabled():
-            return {
-                "window": "#101418",
-                "card": "#1a2027",
-                "field": "#0f141a",
-                "field_alt": "#141a21",
-                "text": "#e5edf4",
-                "heading": "#f8fafc",
-                "subtle": "#9aa8b7",
-                "border": "#3c4652",
-                "button": "#27313d",
-                "button_active": "#334153",
-                "accent": "#2f6fed",
-                "accent_active": "#3b7cff",
-                "disabled": "#7f8a96",
-                "selection": "#2f6fed",
-            }
-        return {
-            "window": "#f4f6f8",
-            "card": "#ffffff",
-            "field": "#ffffff",
-            "field_alt": "#ffffff",
-            "text": "#17212b",
-            "heading": "#0f172a",
-            "subtle": "#475569",
-            "border": "#cbd5e1",
-            "button": "#e2e8f0",
-            "button_active": "#cbd5e1",
-            "accent": "#2563eb",
-            "accent_active": "#1d4ed8",
-            "disabled": "#94a3b8",
-            "selection": "#2563eb",
-        }
-
-    def setup_style(self) -> None:
-        self.colors = self.theme_colors()
-        self.configure(bg=self.colors["window"])
-        style = ttk.Style(self)
-        if "clam" in style.theme_names():
-            style.theme_use("clam")
-
-        base_font = ("Segoe UI", 13)
-        heading_font = ("Segoe UI", 20, "bold")
-        button_font = ("Segoe UI", 13, "bold")
-
-        self.option_add("*Font", base_font)
-        self.option_add("*TCombobox*Listbox.font", base_font)
-
-        style.configure("TFrame", background=self.colors["window"])
-        style.configure("Card.TFrame", background=self.colors["card"], relief="flat")
-        style.configure("TLabel", background=self.colors["window"], foreground=self.colors["text"], font=base_font)
-        style.configure("Card.TLabel", background=self.colors["card"], foreground=self.colors["text"], font=base_font)
-        style.configure("Heading.TLabel", background=self.colors["window"], foreground=self.colors["heading"], font=heading_font)
-        style.configure("Subtle.TLabel", background=self.colors["window"], foreground=self.colors["subtle"], font=("Segoe UI", 11))
-        style.configure("CardSubtle.TLabel", background=self.colors["card"], foreground=self.colors["subtle"], font=("Segoe UI", 11))
-        style.configure(
-            "TButton",
-            font=button_font,
-            padding=(14, 10),
-            background=self.colors["button"],
-            foreground=self.colors["text"],
-            bordercolor=self.colors["border"],
-        )
-        style.map(
-            "TButton",
-            background=[("active", self.colors["button_active"]), ("disabled", self.colors["button"])],
-            foreground=[("disabled", self.colors["disabled"])],
-        )
-        style.configure(
-            "Primary.TButton",
-            font=("Segoe UI", 15, "bold"),
-            padding=(20, 14),
-            background=self.colors["accent"],
-            foreground="#ffffff",
-        )
-        style.map(
-            "Primary.TButton",
-            background=[("active", self.colors["accent_active"]), ("disabled", self.colors["button"])],
-            foreground=[("disabled", self.colors["disabled"])],
-        )
-        style.configure("Danger.TButton", font=button_font, padding=(14, 10))
-        style.configure("TRadiobutton", background=self.colors["card"], foreground=self.colors["text"], font=base_font, padding=8)
-        style.configure("TCheckbutton", background=self.colors["card"], foreground=self.colors["text"], font=base_font, padding=8)
-        style.map("TCheckbutton", background=[("active", self.colors["card"])], foreground=[("disabled", self.colors["disabled"])])
-        style.configure(
-            "TEntry",
-            fieldbackground=self.colors["field"],
-            foreground=self.colors["text"],
-            bordercolor=self.colors["border"],
-            insertcolor=self.colors["text"],
-        )
-        style.configure(
-            "Horizontal.TProgressbar",
-            thickness=28,
-            background=self.colors["accent"],
-            troughcolor=self.colors["field_alt"],
-        )
-        style.configure(
-            "Treeview",
-            font=("Segoe UI", 11),
-            rowheight=32,
-            background=self.colors["field"],
-            fieldbackground=self.colors["field"],
-            foreground=self.colors["text"],
-            bordercolor=self.colors["border"],
-        )
-        style.configure(
-            "Treeview.Heading",
-            font=("Segoe UI", 11, "bold"),
-            background=self.colors["field_alt"],
-            foreground=self.colors["text"],
-        )
-        style.map("Treeview", background=[("selected", self.colors["selection"])], foreground=[("selected", "#ffffff")])
+        try:
+            self.iconbitmap(default=str(resource_path("assets", "app.ico")))
+        except tk.TclError:
+            pass
 
     def build_ui(self) -> None:
-        self.ui_canvas = tk.Canvas(self, bg=self.colors["window"], highlightthickness=0)
-        self.ui_scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.ui_canvas.yview)
-        self.ui_canvas.configure(yscrollcommand=self.ui_scrollbar.set)
-        self.ui_scrollbar.pack(side="right", fill="y")
-        self.ui_canvas.pack(side="left", fill="both", expand=True)
-
-        outer = ttk.Frame(self.ui_canvas, padding=20)
-        self.ui_window = self.ui_canvas.create_window((0, 0), window=outer, anchor="nw")
-        outer.bind("<Configure>", self.sync_scroll_region)
-        self.ui_canvas.bind("<Configure>", self.sync_scroll_width)
-
-        ttk.Label(outer, text=APP_DISPLAY_NAME, style="Heading.TLabel").pack(anchor="w")
-        ttk.Label(
-            outer,
-            text="Paste one or more video links, choose video or audio, then press Start Download.",
-            style="Subtle.TLabel",
-        ).pack(anchor="w", pady=(2, 16))
-
-        main = ttk.Frame(outer)
-        main.pack(fill="both", expand=True)
-        main.columnconfigure(0, weight=3)
-        main.columnconfigure(1, weight=2)
-        main.rowconfigure(2, weight=1)
-
-        input_card = ttk.Frame(main, style="Card.TFrame", padding=16)
-        input_card.grid(row=0, column=0, sticky="nsew", padx=(0, 12), pady=(0, 12))
-        input_card.columnconfigure(0, weight=1)
-
-        ttk.Label(input_card, text="Video links", style="Card.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(input_card, text="One link per line is best.", style="CardSubtle.TLabel").grid(
-            row=1, column=0, sticky="w", pady=(0, 8)
-        )
-
-        self.url_text = tk.Text(input_card, height=7, wrap="word", font=("Segoe UI", 13), undo=True)
-        self.url_text.grid(row=2, column=0, sticky="nsew")
-        self.url_text.configure(borderwidth=1, relief="solid")
-        input_card.rowconfigure(2, weight=1)
-
-        url_buttons = ttk.Frame(input_card, style="Card.TFrame")
-        url_buttons.grid(row=3, column=0, sticky="ew", pady=(10, 0))
-        ttk.Button(url_buttons, text="Paste from Clipboard", command=self.paste_clipboard).pack(side="left")
-        ttk.Button(url_buttons, text="Clear Links", command=lambda: self.url_text.delete("1.0", "end")).pack(
-            side="left", padx=(10, 0)
-        )
-
-        options_card = ttk.Frame(main, style="Card.TFrame", padding=16)
-        options_card.grid(row=0, column=1, sticky="nsew", pady=(0, 12))
-        options_card.columnconfigure(0, weight=1)
-
+        px = self.theme.px
+        self.small_font = tkfont.Font(root=self, font=FONT_SMALL)
         self.mode_var = tk.StringVar(value=self.settings.get("mode", "video"))
         self.quality_var = tk.StringVar(value=self.settings.get("quality", "best"))
         self.save_dir_var = tk.StringVar(value=self.settings.get("save_dir", str(self.paths.downloads)))
         self.dark_mode_var = tk.BooleanVar(value=bool(self.settings.get("dark_mode", False)))
-
-        ttk.Label(options_card, text="Download type", style="Card.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Radiobutton(options_card, text="Video file (MP4)", variable=self.mode_var, value="video").grid(
-            row=1, column=0, sticky="w"
-        )
-        ttk.Radiobutton(options_card, text="Audio file (MP3)", variable=self.mode_var, value="audio").grid(
-            row=2, column=0, sticky="w"
-        )
-
-        ttk.Label(options_card, text="Quality", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=(14, 0))
-        ttk.Radiobutton(options_card, text="Best quality", variable=self.quality_var, value="best").grid(
-            row=4, column=0, sticky="w"
-        )
-        ttk.Radiobutton(options_card, text="Smaller file", variable=self.quality_var, value="small").grid(
-            row=5, column=0, sticky="w"
-        )
-
-        ttk.Label(options_card, text="Save location", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=(14, 4))
-        save_row = ttk.Frame(options_card, style="Card.TFrame")
-        save_row.grid(row=7, column=0, sticky="ew")
-        save_row.columnconfigure(0, weight=1)
-        self.save_entry = ttk.Entry(save_row, textvariable=self.save_dir_var, font=("Segoe UI", 11))
-        self.save_entry.grid(row=0, column=0, sticky="ew")
-        ttk.Button(save_row, text="Browse", command=self.choose_save_folder).grid(row=0, column=1, padx=(8, 0))
-
-        primary_actions = ttk.Frame(options_card, style="Card.TFrame")
-        primary_actions.grid(row=8, column=0, sticky="ew", pady=(18, 0))
-        primary_actions.columnconfigure(0, weight=1)
-        self.start_button = ttk.Button(
-            primary_actions, text="Start Download", style="Primary.TButton", command=self.start_downloads
-        )
-        self.start_button.grid(row=0, column=0, sticky="ew")
-        self.cancel_button = ttk.Button(primary_actions, text="Cancel", command=self.cancel_download, state="disabled")
-        self.cancel_button.grid(row=1, column=0, sticky="ew", pady=(8, 0))
-        ttk.Checkbutton(
-            primary_actions,
-            text="Dark mode",
-            variable=self.dark_mode_var,
-            command=self.toggle_dark_mode,
-        ).grid(row=2, column=0, sticky="w", pady=(10, 0))
-
-        actions_card = ttk.Frame(main, style="Card.TFrame", padding=16)
-        actions_card.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 12))
-        actions_card.columnconfigure(0, weight=1)
-
-        self.status_var = tk.StringVar(value=f"Ready. Files will save to {self.save_dir_var.get()}.")
+        self.details_var = tk.BooleanVar(value=bool(self.settings.get("show_details", False)))
+        self.status_var = tk.StringVar(value="Ready when you are.")
+        self.progress_text_var = tk.StringVar()
         self.progress_var = tk.DoubleVar(value=0)
 
-        self.progress = ttk.Progressbar(
-            actions_card, orient="horizontal", mode="determinate", maximum=100, variable=self.progress_var
-        )
-        self.progress.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        ttk.Label(actions_card, textvariable=self.status_var, style="Card.TLabel").grid(
-            row=1, column=0, sticky="w", pady=(0, 10)
-        )
+        outer = ttk.Frame(self, padding=(px(18), px(10), px(18), px(16)))
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(2, weight=1)
 
-        secondary_actions = ttk.Frame(actions_card, style="Card.TFrame")
-        secondary_actions.grid(row=2, column=0, sticky="w")
-        ttk.Button(secondary_actions, text="Open Downloads Folder", command=self.open_save_folder).grid(
-            row=0, column=0, sticky="w"
-        )
-        self.open_file_button = ttk.Button(
-            secondary_actions, text="Open Last File", command=self.open_last_file, state="disabled"
-        )
-        self.open_file_button.grid(row=0, column=1, sticky="w", padx=(10, 0))
-        ttk.Button(secondary_actions, text="Check / Update Downloader", command=self.check_update_downloader).grid(
-            row=1, column=0, sticky="w", pady=(10, 0)
-        )
-        self.details_button = ttk.Button(secondary_actions, text="Show Details", command=self.toggle_details)
-        self.details_button.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=(10, 0))
-        self.check_app_button = ttk.Button(secondary_actions, text="Check App Updates", command=self.check_app_updates)
-        self.check_app_button.grid(row=2, column=0, sticky="w", pady=(10, 0))
+        header = ttk.Frame(outer)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, px(10)))
+        header.columnconfigure(0, weight=1)
+        ttk.Label(header, text=APP_DISPLAY_NAME, style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        self.build_menu(header).grid(row=0, column=1, sticky="e")
 
-        queue_card = ttk.Frame(main, style="Card.TFrame", padding=16)
-        queue_card.grid(row=2, column=0, sticky="nsew", padx=(0, 12))
-        queue_card.rowconfigure(1, weight=1)
-        queue_card.columnconfigure(0, weight=1)
-        ttk.Label(queue_card, text="Download queue", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
+        self.banner = ttk.Frame(outer)
+        self.banner.grid(row=1, column=0, sticky="ew", pady=(0, px(12)))
+        self.banner.grid_remove()
 
-        self.queue_tree = ttk.Treeview(queue_card, columns=("status", "type", "quality", "file"), show="tree headings")
-        self.queue_tree.heading("#0", text="Link")
-        self.queue_tree.heading("status", text="Status")
-        self.queue_tree.heading("type", text="Type")
-        self.queue_tree.heading("quality", text="Quality")
-        self.queue_tree.heading("file", text="File")
-        self.queue_tree.column("#0", width=260, stretch=True)
-        self.queue_tree.column("status", width=120)
-        self.queue_tree.column("type", width=80)
-        self.queue_tree.column("quality", width=90)
-        self.queue_tree.column("file", width=240, stretch=True)
-        self.queue_tree.grid(row=1, column=0, sticky="nsew")
+        body = ttk.Frame(outer)
+        body.grid(row=2, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=3, uniform="body")
+        body.columnconfigure(1, weight=2, uniform="body")
+        body.rowconfigure(0, weight=1)
 
-        history_card = ttk.Frame(main, style="Card.TFrame", padding=16)
-        history_card.grid(row=2, column=1, sticky="nsew")
-        history_card.rowconfigure(1, weight=1)
-        history_card.columnconfigure(0, weight=1)
-        ttk.Label(history_card, text="Recent downloads", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
-        self.history_list = tk.Listbox(history_card, font=("Segoe UI", 11), height=8)
-        self.history_list.grid(row=1, column=0, sticky="nsew")
-        history_buttons = ttk.Frame(history_card, style="Card.TFrame")
-        history_buttons.grid(row=2, column=0, sticky="ew", pady=(10, 0))
-        ttk.Button(history_buttons, text="Open Selected", command=self.open_selected_history).pack(side="left")
-        ttk.Button(history_buttons, text="Refresh", command=self.refresh_history).pack(side="left", padx=(10, 0))
-        self.refresh_history()
+        steps = ttk.Frame(body)
+        steps.grid(row=0, column=0, sticky="nsew", padx=(0, px(12)))
+        steps.columnconfigure(0, weight=1)
+        steps.rowconfigure(0, weight=1)
+        self.build_links_card(steps).grid(row=0, column=0, sticky="nsew")
+        self.build_options_card(steps).grid(row=1, column=0, sticky="ew", pady=px(12))
+        self.build_folder_card(steps).grid(row=2, column=0, sticky="ew")
+        self.build_downloads_card(body).grid(row=0, column=1, sticky="nsew")
+        self.build_action_bar(outer).grid(row=3, column=0, sticky="ew", pady=(px(12), 0))
 
-        self.details_frame = ttk.Frame(outer, padding=(0, 12, 0, 0))
-        self.log_text = tk.Text(self.details_frame, height=8, wrap="word", font=("Consolas", 10))
-        self.log_text.pack(fill="both", expand=True)
-        if self.settings.get("show_details", False):
-            self.toggle_details()
         self.apply_widget_colors()
+        self.refresh_downloads()
+        self.show_save_folder()
+        self.update_details_visibility()
+        self.bind_class("TButton", "<Return>", lambda event: event.widget.invoke())
+        self.url_text.bind("<Control-Return>", self.start_from_keyboard)
 
-    def sync_scroll_region(self, _event: tk.Event) -> None:
-        self.ui_canvas.configure(scrollregion=self.ui_canvas.bbox("all"))
+    def card(self, parent: tk.Misc) -> ttk.Frame:
+        frame = ttk.Frame(parent, style="Card.TFrame", padding=(self.theme.px(16), self.theme.px(12)))
+        frame.columnconfigure(0, weight=1)
+        return frame
 
-    def sync_scroll_width(self, event: tk.Event) -> None:
-        self.ui_canvas.itemconfigure(self.ui_window, width=event.width)
+    def build_menu(self, parent: tk.Misc) -> ttk.Menubutton:
+        button = ttk.Menubutton(parent, text="Menu  \u25be", style="Header.TMenubutton")
+        self.menu = tk.Menu(button, tearoff=False, font=FONT, borderwidth=0, activeborderwidth=self.theme.px(4))
+        self.menu.add_checkbutton(label="Dark mode", variable=self.dark_mode_var, command=self.toggle_dark_mode)
+        self.menu.add_checkbutton(
+            label="Show technical details", variable=self.details_var, command=self.toggle_details
+        )
+        self.menu.add_separator()
+        self.menu.add_command(label="Check for app updates", command=self.check_app_updates)
+        self.menu.add_command(label="Update the downloader", command=self.check_update_downloader)
+        self.menu.add_separator()
+        self.menu.add_command(label=f"Version {APP_VERSION}", state="disabled")
+        button.configure(menu=self.menu)
+        return button
+
+    def build_links_card(self, parent: tk.Misc) -> ttk.Frame:
+        px = self.theme.px
+        card = self.card(parent)
+        card.rowconfigure(1, weight=1)
+        ttk.Label(card, text="1.  Paste your video links", style="Section.Card.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, px(8))
+        )
+        field = ttk.Frame(card, style="Field.TFrame", padding=px(8))
+        field.grid(row=1, column=0, sticky="nsew")
+        # Ask for one line only and let the layout stretch it, so small screens still fit.
+        self.url_text = tk.Text(
+            field, height=1, width=20, wrap="char", font=FONT, undo=True, borderwidth=0, highlightthickness=0
+        )
+        self.url_text.pack(fill="both", expand=True)
+        self.url_hint = ttk.Label(
+            self.url_text, text="Copy a link, then press Paste Link. One link per line.", style="Placeholder.TLabel"
+        )
+        self.url_hint.bind("<Button-1>", lambda _event: self.url_text.focus_set())
+        self.url_text.bind("<FocusIn>", lambda _event: field.state(["focus"]))
+        self.url_text.bind("<FocusOut>", lambda _event: field.state(["!focus"]))
+        self.url_text.bind("<<Modified>>", self.on_links_changed)
+        self.url_text.bind("<Tab>", self.focus_next_widget)
+        self.on_links_changed()
+
+        buttons = ttk.Frame(card, style="Inner.TFrame")
+        buttons.grid(row=2, column=0, sticky="ew", pady=(px(10), 0))
+        ttk.Button(buttons, text="Paste Link", command=self.paste_clipboard).pack(side="left")
+        ttk.Button(buttons, text="Clear", command=self.clear_links).pack(side="left", padx=(px(8), 0))
+        return card
+
+    def build_options_card(self, parent: tk.Misc) -> ttk.Frame:
+        px = self.theme.px
+        card = self.card(parent)
+        ttk.Label(card, text="2.  Choose what to save", style="Section.Card.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, px(8))
+        )
+        card.columnconfigure((0, 1), weight=1, uniform="tiles")
+        tiles = (
+            (1, 0, "Video (MP4)", self.mode_var, "video"),
+            (1, 1, "Audio only (MP3)", self.mode_var, "audio"),
+            (2, 0, "Best quality", self.quality_var, "best"),
+            (2, 1, "Smaller file", self.quality_var, "small"),
+        )
+        for row, column, text, variable, value in tiles:
+            ttk.Radiobutton(card, text=text, variable=variable, value=value, style="Tile.TRadiobutton").grid(
+                row=row,
+                column=column,
+                sticky="ew",
+                padx=(0, px(4)) if column == 0 else (px(4), 0),
+                pady=(0, px(8)) if row == 1 else 0,
+            )
+        return card
+
+    def build_folder_card(self, parent: tk.Misc) -> ttk.Frame:
+        card = self.card(parent)
+        self.folder_name_var = tk.StringVar()
+        self.folder_path_var = tk.StringVar()
+        ttk.Label(card, textvariable=self.folder_name_var, style="Section.Card.TLabel", width=1).grid(
+            row=0, column=0, sticky="ew"
+        )
+        self.folder_path_label = ttk.Label(
+            card, textvariable=self.folder_path_var, style="Subtle.Card.TLabel", width=1
+        )
+        self.folder_path_label.grid(row=1, column=0, sticky="ew")
+        self.folder_path_label.bind("<Configure>", lambda _event: self.show_save_folder())
+        ttk.Button(card, text="Change Folder", command=self.choose_save_folder).grid(
+            row=0, column=1, rowspan=2, padx=(self.theme.px(12), 0)
+        )
+        return card
+
+    def build_downloads_card(self, parent: tk.Misc) -> ttk.Frame:
+        px = self.theme.px
+        card = self.card(parent)
+        card.rowconfigure(1, weight=1)
+        ttk.Label(card, text="Your downloads", style="Section.Card.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, px(8))
+        )
+        self.downloads_tree = ttk.Treeview(
+            card, columns=("info",), show="tree", selectmode="browse", style="List.Treeview", height=1
+        )
+        self.downloads_tree.column("#0", width=px(150), minwidth=px(80), stretch=True)
+        self.downloads_tree.column("info", width=px(110), minwidth=px(110), stretch=False, anchor="e")
+        self.downloads_tree.grid(row=1, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(
+            card, orient="vertical", command=self.downloads_tree.yview, style="Slim.Vertical.TScrollbar"
+        )
+
+        def scrolled(first: str, last: str) -> None:
+            scrollbar.set(first, last)
+            if float(first) <= 0 and float(last) >= 1:
+                scrollbar.grid_remove()
+            else:
+                scrollbar.grid(row=1, column=1, sticky="ns", padx=(px(4), 0))
+
+        self.downloads_tree.configure(yscrollcommand=scrolled)
+        # Column widths settle after the resize event itself, so wait for that.
+        self.downloads_tree.bind("<Configure>", lambda _event: self.after_idle(self.refit_row_labels))
+        self.downloads_tree.bind("<<TreeviewSelect>>", lambda _event: self.update_open_buttons())
+        self.downloads_tree.bind("<Double-1>", lambda _event: self.open_selected())
+        self.downloads_tree.bind("<Return>", lambda _event: self.open_selected())
+        self.empty_label = ttk.Label(
+            self.downloads_tree,
+            text="Nothing here yet.\nFinished downloads\nwill appear here.",
+            style="Subtle.Card.TLabel",
+            justify="center",
+        )
+
+        self.details_frame = ttk.Frame(card, style="Inner.TFrame")
+        self.details_frame.columnconfigure(0, weight=1)
+        self.details_frame.rowconfigure(1, weight=1)
+        ttk.Label(self.details_frame, text="Technical details", style="Subtle.Card.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(px(8), px(4))
+        )
+        log_field = ttk.Frame(self.details_frame, style="Field.TFrame", padding=px(6))
+        log_field.grid(row=1, column=0, sticky="nsew")
+        self.log_text = tk.Text(
+            log_field,
+            height=1,
+            width=10,
+            wrap="char",
+            font=FONT_LOG,
+            state="disabled",
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        self.log_text.pack(fill="both", expand=True)
+
+        buttons = ttk.Frame(card, style="Inner.TFrame")
+        buttons.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(px(10), 0))
+        self.open_button = ttk.Button(buttons, text="Open", command=self.open_selected)
+        self.open_button.pack(side="left")
+        self.show_button = ttk.Button(buttons, text="Show in Folder", command=self.show_selected_in_folder)
+        self.show_button.pack(side="left", padx=(px(8), 0))
+        return card
+
+    def build_action_bar(self, parent: tk.Misc) -> ttk.Frame:
+        px = self.theme.px
+        bar = self.card(parent)
+        bar.rowconfigure(0, weight=1)
+        ttk.Label(bar, textvariable=self.status_var, style="Strong.Card.TLabel", width=1).grid(
+            row=0, column=0, sticky="ew"
+        )
+        self.progress = ttk.Progressbar(
+            bar, maximum=100, variable=self.progress_var, style="Round.Horizontal.TProgressbar"
+        )
+        self.progress.grid(row=1, column=0, sticky="ew", pady=px(4))
+        self.progress.grid_remove()
+        self.progress_label = ttk.Label(
+            bar, textvariable=self.progress_text_var, style="Subtle.Card.TLabel", width=1
+        )
+        self.progress_label.grid(row=2, column=0, sticky="ew")
+        self.progress_label.grid_remove()
+        self.start_button = ttk.Button(
+            bar, text="Start Download", style="Primary.TButton", command=self.start_downloads
+        )
+        self.cancel_button = ttk.Button(bar, text="Cancel", style="Danger.TButton", command=self.cancel_download)
+        for button in (self.start_button, self.cancel_button):
+            button.grid(row=0, column=1, rowspan=3, sticky="ew", padx=(px(16), 0))
+        bar.columnconfigure(1, minsize=self.start_button.winfo_reqwidth() + px(16))
+        self.cancel_button.grid_remove()
+        return bar
+
+    def apply_widget_colors(self) -> None:
+        """Colour the few classic Tk widgets that ttk themes do not reach."""
+        c = self.theme.colors
+        for widget in (self.url_text, self.log_text):
+            widget.configure(
+                bg=c["field"],
+                fg=c["text"],
+                insertbackground=c["text"],
+                selectbackground=c["accent"],
+                selectforeground=c["on_accent"],
+            )
+        self.menu.configure(
+            bg=c["card"],
+            fg=c["text"],
+            activebackground=c["accent"],
+            activeforeground=c["on_accent"],
+            disabledforeground=c["disabled_text"],
+            selectcolor=c["text"],
+        )
+        self.downloads_tree.tag_configure("complete", foreground=c["ok_text"])
+        self.downloads_tree.tag_configure("failed", foreground=c["bad_text"])
+        self.downloads_tree.tag_configure("cancelled", foreground=c["subtle"])
+        set_dark_title_bar(self, self.dark_mode_var.get())
+
+    # ------------------------------------------------------------------
+    # Banner: messages inside the window instead of pop-ups
+    # ------------------------------------------------------------------
+    def show_banner(self, kind: str, message: str, *actions: tuple[str, Callable[[], object]]) -> None:
+        px, name = self.theme.px, kind.title()
+        self.hide_banner()
+        self.banner_kind, self.banner_message = kind, message
+        self.banner.configure(style=f"{name}.Banner.TFrame", padding=(px(14), px(8)))
+        self.banner.columnconfigure(1, weight=1)
+        icon = {"info": "i", "success": "\u2713", "warning": "!", "error": "\u2715"}[kind]
+        ttk.Label(self.banner, text=icon, style=f"{name}.BannerIcon.TLabel").grid(
+            row=0, column=0, padx=(0, px(12))
+        )
+        label = ttk.Label(self.banner, text=message, style=f"{name}.Banner.TLabel", width=1)
+        label.grid(row=0, column=1, sticky="ew")
+        label.bind("<Configure>", lambda event: label.configure(wraplength=event.width))
+        for column, (text, command) in enumerate((*actions, ("Close", self.hide_banner)), start=2):
+            ttk.Button(self.banner, text=text, style=f"{name}.Banner.TButton", command=command).grid(
+                row=0, column=column, padx=(px(8), 0)
+            )
+        self.banner.grid()
+
+    def hide_banner(self) -> None:
+        self.banner_kind = self.banner_message = ""
+        for child in self.banner.winfo_children():
+            child.destroy()
+        self.banner.grid_remove()
+
+    # ------------------------------------------------------------------
+    # Links, folder and menu actions
+    # ------------------------------------------------------------------
+    def focus_next_widget(self, event: tk.Event) -> str:
+        event.widget.tk_focusNext().focus_set()
+        return "break"
+
+    def start_from_keyboard(self, _event: tk.Event) -> str:
+        self.start_downloads()
+        return "break"
+
+    def on_links_changed(self, _event: Optional[tk.Event] = None) -> None:
+        # Resetting the flag fires this event again, so only do it when it is set.
+        if self.url_text.edit_modified():
+            self.url_text.edit_modified(False)
+        if self.url_text.get("1.0", "end").strip():
+            self.url_hint.place_forget()
+        else:
+            self.url_hint.place(x=0, y=0)
+
+    def clear_links(self) -> None:
+        self.url_text.delete("1.0", "end")
 
     def offer_clipboard_url(self) -> None:
         try:
-            text = self.clipboard_get().strip()
-        except Exception:
+            text = self.clipboard_get()
+        except tk.TclError:
             return
         if URL_RE.search(text) and not self.url_text.get("1.0", "end").strip():
-            use_link = messagebox.askyesno(
-                APP_DISPLAY_NAME,
-                "A video link appears to be copied already.\n\nWould you like to paste it into the downloader?",
+            self.show_banner(
+                "info", "You have a link copied. Do you want to use it?", ("Paste Link", self.paste_clipboard)
             )
-            if use_link:
-                self.url_text.insert("1.0", text)
 
     def paste_clipboard(self) -> None:
         try:
-            text = self.clipboard_get()
-        except Exception:
-            messagebox.showwarning(APP_DISPLAY_NAME, "There is nothing readable on the clipboard.")
+            text = self.clipboard_get().strip()
+        except tk.TclError:
+            text = ""
+        if not URL_RE.search(text):
+            self.show_banner(
+                "warning", "No link has been copied yet. Copy a video link first, then press Paste Link."
+            )
             return
-        if self.url_text.get("1.0", "end").strip():
-            self.url_text.insert("end", "\n" + text.strip())
-        else:
-            self.url_text.insert("1.0", text.strip())
+        existing = self.url_text.get("1.0", "end-1c")
+        separator = "\n" if existing and not existing.endswith("\n") else ""
+        self.url_text.insert("end-1c", separator + text + "\n")
+        self.url_text.see("end")
+        self.hide_banner()
+
+    def remove_finished_links(self) -> None:
+        """Leave only links that still need downloading, so they can be retried."""
+        finished = {job.url for job in self.jobs if job.status == "Complete"}
+        remaining = [url for url in self.extract_urls() if url not in finished]
+        self.clear_links()
+        if remaining:
+            self.url_text.insert("1.0", "\n".join(remaining) + "\n")
 
     def choose_save_folder(self) -> None:
         chosen = filedialog.askdirectory(initialdir=self.save_dir_var.get() or str(self.paths.downloads))
         if chosen:
-            self.save_dir_var.set(chosen)
-            self.status_var.set(f"Files will save to {chosen}.")
+            self.save_dir_var.set(str(Path(chosen)))
+            self.show_save_folder()
+            self.hide_banner()
             self.save_settings()
 
+    def show_save_folder(self) -> None:
+        path = self.save_dir_var.get()
+        self.folder_name_var.set(f"3.  Save to {Path(path).name or path}")
+        width = self.folder_path_label.winfo_width()
+        self.folder_path_var.set(shorten_to_width(path, self.small_font, width, middle=True))
+
     def toggle_details(self) -> None:
-        self.details_visible = not self.details_visible
-        if self.details_visible:
-            self.details_frame.pack(fill="both", expand=False)
-        else:
-            self.details_frame.pack_forget()
-        self.details_button.configure(text="Hide Details" if self.details_visible else "Show Details")
+        self.update_details_visibility()
         self.save_settings()
+
+    def show_details(self) -> None:
+        self.details_var.set(True)
+        self.toggle_details()
+
+    def update_details_visibility(self) -> None:
+        card = self.details_frame.master
+        if self.details_var.get():
+            self.details_frame.grid(row=2, column=0, columnspan=2, sticky="nsew")
+            card.rowconfigure(2, weight=1)
+        else:
+            self.details_frame.grid_remove()
+            card.rowconfigure(2, weight=0)
 
     def toggle_dark_mode(self) -> None:
-        self.setup_style()
+        self.theme.apply(self.dark_mode_var.get())
         self.apply_widget_colors()
         self.save_settings()
-
-    def apply_widget_colors(self) -> None:
-        if hasattr(self, "ui_canvas"):
-            self.ui_canvas.configure(bg=self.colors["window"])
-        text_options = {
-            "bg": self.colors["field"],
-            "fg": self.colors["text"],
-            "insertbackground": self.colors["text"],
-            "selectbackground": self.colors["selection"],
-            "selectforeground": "#ffffff",
-            "highlightbackground": self.colors["border"],
-            "highlightcolor": self.colors["accent"],
-        }
-        if hasattr(self, "url_text"):
-            self.url_text.configure(**text_options)
-        if hasattr(self, "log_text"):
-            self.log_text.configure(**text_options)
-        if hasattr(self, "history_list"):
-            self.history_list.configure(
-                bg=self.colors["field"],
-                fg=self.colors["text"],
-                selectbackground=self.colors["selection"],
-                selectforeground="#ffffff",
-                highlightbackground=self.colors["border"],
-                highlightcolor=self.colors["accent"],
-            )
 
     def write_log(self, text: str) -> None:
         self.log_text.configure(state="normal")
         self.log_text.insert("end", text.rstrip() + "\n")
+        self.log_text.delete("1.0", "end-2000l")
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
-    def refresh_history(self) -> None:
-        self.history_entries = self.load_history()
-        self.history_list.delete(0, "end")
-        for entry in self.history_entries[:20]:
-            file_path = entry.get("file_path") or entry.get("url", "")
-            label = Path(file_path).name if file_path else entry.get("url", "Unknown")
-            self.history_list.insert("end", label)
+    # ------------------------------------------------------------------
+    # Downloads list: this session's queue followed by earlier downloads
+    # ------------------------------------------------------------------
+    def refresh_downloads(self) -> None:
+        tree = self.downloads_tree
+        selected = self.selected_path()
+        tree.delete(*tree.get_children())
+        self.row_paths, self.row_labels = {}, {}
+        for index in range(len(self.jobs)):
+            tree.insert("", "end", iid=f"job-{index}")
+            self.update_queue_row(index)
+
+        listed = {job.file_path for job in self.jobs if job.status == "Complete"}
+        for index, entry in enumerate(self.load_history()[:50]):
+            file_path = str(entry.get("file_path") or "")
+            if file_path and file_path in listed:
+                continue
+            listed.add(file_path)
+            iid = f"history-{index}"
+            title = str(entry.get("title") or "")
+            label = download_label(title, file_path) if file_path else str(entry.get("url", "Unknown"))
+            tree.insert("", "end", iid=iid, values=(friendly_date(str(entry.get("downloaded_at", ""))),))
+            self.set_row_label(iid, label)
+            if file_path:
+                self.row_paths[iid] = Path(file_path)
+
+        for iid, path in self.row_paths.items():
+            if path == selected:
+                tree.selection_set(iid)
+                break
+        if tree.get_children():
+            self.empty_label.place_forget()
+        else:
+            self.empty_label.place(relx=0.5, rely=0.45, anchor="center")
+        self.update_open_buttons()
+
+    def update_queue_row(self, index: int, info: str = "") -> None:
+        job, iid = self.jobs[index], f"job-{index}"
+        if job.status == "Complete" and job.file_path:
+            label = download_label(job.title, job.file_path)
+            self.row_paths[iid] = Path(job.file_path)
+        else:
+            label = job.title or job.url
+        mark = {"Complete": "\u2713 ", "Failed": "\u2715 "}.get(job.status, "")
+        self.downloads_tree.item(iid, values=(info or mark + job.status,), tags=(job.status.lower(),))
+        self.set_row_label(iid, label)
+
+    def set_row_label(self, iid: str, label: str) -> None:
+        self.row_labels[iid] = label
+        width = self.downloads_tree.column("#0", "width") - self.theme.px(12)
+        self.downloads_tree.item(iid, text=shorten_to_width(label, self.small_font, width))
+
+    def refit_row_labels(self) -> None:
+        for iid, label in self.row_labels.items():
+            self.set_row_label(iid, label)
+
+    def selected_path(self) -> Optional[Path]:
+        selection = self.downloads_tree.selection()
+        return self.row_paths.get(selection[0]) if selection else None
+
+    def update_open_buttons(self) -> None:
+        state = "normal" if self.selected_path() else "disabled"
+        self.open_button.configure(state=state)
+        self.show_button.configure(state=state)
+
+    def open_selected(self) -> None:
+        self.open_download(self.selected_path())
+
+    def show_selected_in_folder(self) -> None:
+        self.show_in_folder(self.selected_path())
+
+    def open_download(self, path: Optional[Path]) -> None:
+        if path and self.check_file_exists(path):
+            self.open_path(path)
+
+    def show_in_folder(self, path: Optional[Path]) -> None:
+        if not path or not self.check_file_exists(path):
+            return
+        if platform.system() == "Windows":
+            subprocess.Popen(f'explorer /select,"{path}"')
+        else:
+            self.open_path(path.parent)
+
+    def check_file_exists(self, path: Path) -> bool:
+        if path.exists():
+            return True
+        self.show_banner("warning", "That file could not be found. It may have been moved or deleted.")
+        return False
 
     # ------------------------------------------------------------------
     # Downloader command construction
@@ -717,6 +927,8 @@ class SimpleYTDLPApp(tk.Tk):
             "--restrict-filenames",
             "--progress",
             "--print",
+            "before_dl:VIDEO_TITLE:%(title)s",
+            "--print",
             "after_move:FINAL_FILE:%(filepath)s",
             "-o",
             output_template,
@@ -760,15 +972,25 @@ class SimpleYTDLPApp(tk.Tk):
 
     @staticmethod
     def summarize_downloader_error(output: str) -> str:
+        explanations = (
+            (
+                "[errno 13]",
+                "Windows blocked the downloader from saving the file. Try a different save folder, "
+                "and close the file if it is already open. Antivirus software can also cause this.",
+            ),
+            ("private video", "This video is private, so it cannot be downloaded."),
+            ("video unavailable", "This video is not available. It may have been removed."),
+            ("sign in to confirm", "The website is asking for a sign-in, so this video cannot be downloaded."),
+            ("unsupported url", "This link does not lead to a video the app can download."),
+            ("http error 404", "Nothing was found at this link. Check that it is correct."),
+            ("getaddrinfo failed", "The website could not be reached. Check your internet connection."),
+        )
         lines = [line.strip() for line in output.splitlines() if line.strip()]
         for line in reversed(lines):
             if line.startswith("ERROR:"):
-                if "[errno 13]" in line.lower():
-                    return (
-                        "Windows blocked the downloader from saving the file. Try a different save folder, "
-                        "and close the file if it is already open. Antivirus software can also cause this."
-                        f"\n\nDetails: {line[:500]}"
-                    )
+                for marker, explanation in explanations:
+                    if marker in line.lower():
+                        return f"{explanation}\n\nDetails: {line[:500]}"
                 return line[:500]
         return "The downloader stopped before it could save the file."
 
@@ -777,54 +999,56 @@ class SimpleYTDLPApp(tk.Tk):
         """Return the outcome ("success", "partial" or "failed") and a message for the user."""
         total = completed + len(failures)
         if not failures:
-            return "success", f"Download complete. {completed} of {total} file(s) saved to {save_dir}."
+            what = "Your download is ready." if total == 1 else f"All {total} downloads are ready."
+            return "success", f"{what} Saved to {save_dir}"
         if completed:
             outcome = "partial"
-            message = f"Only {completed} of {total} file(s) were saved to {save_dir}. {len(failures)} failed."
+            message = f"{completed} of {total} downloads were saved. {len(failures)} could not be downloaded."
         else:
             outcome = "failed"
-            message = "Download failed. No files were saved."
-        return outcome, f"{message}\n\nReason: {failures[0]}"
+            message = "The download did not work. Nothing was saved."
+        return outcome, f"{message}\n\n{failures[0]}"
 
     # ------------------------------------------------------------------
     # Download handling
     # ------------------------------------------------------------------
     def extract_urls(self) -> list[str]:
-        raw = self.url_text.get("1.0", "end")
-        urls = []
-        for line in raw.splitlines():
-            found = URL_RE.findall(line)
-            urls.extend(found)
-        return list(dict.fromkeys(urls))
+        return list(dict.fromkeys(URL_RE.findall(self.url_text.get("1.0", "end"))))
 
     def start_downloads(self) -> None:
+        if self.worker and self.worker.is_alive():
+            return
         urls = self.extract_urls()
         if not urls:
-            messagebox.showwarning(APP_DISPLAY_NAME, "Please paste at least one video link first.")
+            self.show_banner("warning", "Paste at least one video link first, then press Start Download.")
+            self.url_text.focus_set()
             return
 
         save_dir = Path(self.save_dir_var.get()).expanduser()
         try:
             save_dir.mkdir(parents=True, exist_ok=True)
         except Exception as exc:
-            messagebox.showerror(APP_DISPLAY_NAME, f"Could not use this save folder:\n\n{save_dir}\n\n{exc}")
+            self.show_banner(
+                "error",
+                f"This folder cannot be used: {save_dir}\nChoose a different folder, then try again.",
+                ("Choose Folder", self.choose_save_folder),
+            )
+            self.write_log(f"ERROR: {exc}")
             return
         try:
             check_folder_writable(save_dir)
         except OSError as exc:
-            messagebox.showerror(
-                APP_DISPLAY_NAME,
-                f"Windows will not let this app save files in:\n\n{save_dir}\n\n"
-                f"Press Browse and choose a different folder, then try again.\n\nDetails: {exc}",
+            self.show_banner(
+                "error",
+                f"Windows will not let this app save files in {save_dir}\nChoose a different folder, then try again.",
+                ("Choose Folder", self.choose_save_folder),
             )
+            self.write_log(f"ERROR: {exc}")
             return
 
         yt_dlp = self.find_yt_dlp()
         if yt_dlp is None:
-            messagebox.showerror(
-                APP_DISPLAY_NAME,
-                "The bundled downloader engine was not found.\n\nReinstall SimpleYTDLP or rebuild after running scripts\\get_dependencies.ps1.",
-            )
+            self.show_banner("error", f"Part of the app is missing. Please install {APP_DISPLAY_NAME} again.")
             return
 
         if self.find_ffmpeg_dir() is None:
@@ -837,38 +1061,64 @@ class SimpleYTDLPApp(tk.Tk):
 
         self.save_settings()
         self.jobs = [DownloadJob(url=url, mode=self.mode_var.get(), quality=self.quality_var.get()) for url in urls]
-        self.populate_queue()
+        self.refresh_downloads()
+        self.hide_banner()
         self.set_running(True)
         self.cancel_requested = False
-        self.progress_var.set(0)
-        self.status_var.set(f"Starting {len(self.jobs)} download(s). Files will save to {save_dir}.")
+        self.status_var.set("Getting ready...")
 
         self.worker = threading.Thread(target=self.download_worker, args=(save_dir,), daemon=True)
         self.worker.start()
 
-    def populate_queue(self) -> None:
-        for item in self.queue_tree.get_children():
-            self.queue_tree.delete(item)
-        for index, job in enumerate(self.jobs):
-            self.queue_tree.insert(
-                "",
-                "end",
-                iid=str(index),
-                text=self.shorten(job.url, 45),
-                values=(job.status, job.mode.title(), job.quality.title(), ""),
-            )
-
-    def update_queue_row(self, index: int) -> None:
-        job = self.jobs[index]
-        file_label = Path(job.file_path).name if job.file_path else ""
-        self.queue_tree.item(
-            str(index),
-            values=(job.status, job.mode.title(), job.quality.title(), file_label),
-        )
-
     def set_running(self, running: bool) -> None:
-        self.start_button.configure(state="disabled" if running else "normal")
-        self.cancel_button.configure(state="normal" if running else "disabled")
+        show, hide = (self.cancel_button, self.start_button) if running else (self.start_button, self.cancel_button)
+        hide.grid_remove()
+        show.grid()
+        self.progress_var.set(0)
+        self.progress_text_var.set("")
+        self.progress_index = -1
+        for widget in (self.progress, self.progress_label):
+            if running:
+                widget.grid()
+            else:
+                widget.grid_remove()
+
+    def downloading_status(self, index: int) -> str:
+        count = f" {index + 1} of {len(self.jobs)}" if len(self.jobs) > 1 else ""
+        title = self.jobs[index].title
+        return f"Downloading{count}: {title}" if title else f"Downloading{count}..."
+
+    def show_progress(self, index: int, percent: Optional[float], eta: str) -> None:
+        if index != self.progress_index or percent is None:
+            self.progress_index, self.progress_peak = index, 0.0
+        # Video and sound can arrive as two downloads; never let the bar go backwards.
+        self.progress_peak = max(self.progress_peak, percent or 0.0)
+        self.progress_var.set((index + self.progress_peak / 100) / len(self.jobs) * 100)
+        if self.progress_peak >= 100:
+            self.progress_text_var.set("Finishing up...")
+            self.update_queue_row(index, "Finishing up")
+        elif self.progress_peak > 0:
+            left = friendly_eta(eta) if eta else ""
+            self.progress_text_var.set(f"{self.progress_peak:.0f}%" + (f"  \u2022  {left}" if left else ""))
+            self.update_queue_row(index, f"{self.progress_peak:.0f}%")
+        else:
+            self.progress_text_var.set("Looking up the video...")
+
+    def finish_downloads(self, outcome: str, message: str) -> None:
+        self.set_running(False)
+        self.remove_finished_links()
+        self.refresh_downloads()
+        self.status_var.set("Ready when you are.")
+        kind = {"success": "success", "partial": "warning", "failed": "error"}.get(outcome, "info")
+        actions: list[tuple[str, Callable[[], object]]] = []
+        if outcome in ("partial", "failed"):
+            actions.append(("Show Details", self.show_details))
+        elif outcome == "success" and self.last_completed_file:
+            path = self.last_completed_file
+            actions.append(("Open File", lambda: self.open_download(path)))
+            actions.append(("Show in Folder", lambda: self.show_in_folder(path)))
+        # The technical part stays available under Show Details.
+        self.show_banner(kind, message.split("\n\nDetails:")[0].replace("\n\n", "\n"), *actions)
 
     def download_worker(self, save_dir: Path) -> None:
         completed = 0
@@ -882,8 +1132,8 @@ class SimpleYTDLPApp(tk.Tk):
             self.current_file_path = None
             job.status = "Downloading"
             self.message_queue.put(("queue", index))
-            self.message_queue.put(("status", f"Downloading {index + 1} of {len(self.jobs)}..."))
-            self.message_queue.put(("progress", 0.0))
+            self.message_queue.put(("status", self.downloading_status(index)))
+            self.message_queue.put(("progress", (index, None, "")))
 
             try:
                 process_output = ""
@@ -929,7 +1179,7 @@ class SimpleYTDLPApp(tk.Tk):
                         self.message_queue.put(("log", update_output.strip() or f"Updated {updated_path}"))
                         if update_result.returncode == 0:
                             self.current_file_path = None
-                            self.message_queue.put(("progress", 0.0))
+                            self.message_queue.put(("progress", (index, None, "")))
                             continue
                     break
 
@@ -948,7 +1198,6 @@ class SimpleYTDLPApp(tk.Tk):
                         self.message_queue.put(("log", f"Could not update the download history: {exc}"))
                     if job.file_path:
                         self.last_completed_file = Path(job.file_path)
-                        self.message_queue.put(("last_file", str(self.last_completed_file)))
                 else:
                     job.status = "Failed"
                     failures.append(self.summarize_downloader_error(process_output))
@@ -969,12 +1218,17 @@ class SimpleYTDLPApp(tk.Tk):
         line = line.rstrip("\n")
         self.message_queue.put(("log", line))
 
-        percent_match = PERCENT_RE.search(line)
-        if percent_match:
-            try:
-                self.message_queue.put(("progress", float(percent_match.group(1))))
-            except ValueError:
-                pass
+        progress_match = PROGRESS_RE.search(line)
+        if progress_match:
+            percent, eta = float(progress_match.group(1)), progress_match.group(2) or ""
+            self.message_queue.put(("progress", (index, percent, eta)))
+
+        title_match = TITLE_RE.match(line)
+        if title_match:
+            self.jobs[index].title = title_match.group(1).strip()
+            self.message_queue.put(("status", self.downloading_status(index)))
+            self.message_queue.put(("queue", index))
+            return
 
         final_match = AFTER_MOVE_FILE_RE.match(line.strip())
         if final_match:
@@ -1012,33 +1266,23 @@ class SimpleYTDLPApp(tk.Tk):
                 elif kind == "status":
                     self.status_var.set(str(payload))
                 elif kind == "progress":
-                    self.progress_var.set(float(payload))
+                    self.show_progress(*payload)
                 elif kind == "queue":
                     self.update_queue_row(int(payload))
                 elif kind == "history":
-                    self.refresh_history()
-                elif kind == "last_file":
-                    self.open_file_button.configure(state="normal")
-                elif kind == "info":
-                    messagebox.showinfo(APP_DISPLAY_NAME, str(payload))
-                elif kind == "error":
-                    messagebox.showerror(APP_DISPLAY_NAME, str(payload))
+                    self.refresh_downloads()
+                elif kind == "banner":
+                    self.show_banner(*payload)
                 elif kind == "app_update_result":
-                    self.check_app_button.configure(state="normal")
                     self.handle_app_update_result(payload)
                 elif kind == "app_update_error":
-                    self.check_app_button.configure(state="normal")
-                    self.status_var.set("Could not check for app updates.")
-                    messagebox.showerror(APP_DISPLAY_NAME, f"Could not check for app updates:\n\n{payload}")
+                    self.show_banner(
+                        "error", "Could not check for updates. Check your internet connection and try again."
+                    )
+                    self.write_log(f"App update check failed: {payload}")
                 elif kind == "done":
                     outcome, message = payload
-                    self.set_running(False)
-                    self.progress_var.set(100 if outcome in ("success", "partial") else 0)
-                    self.status_var.set(message.splitlines()[0])
-                    show = {"partial": messagebox.showwarning, "failed": messagebox.showerror}.get(
-                        outcome, messagebox.showinfo
-                    )
-                    show(APP_DISPLAY_NAME, message)
+                    self.finish_downloads(outcome, message)
         except queue.Empty:
             pass
         self.after(100, self.process_queue)
@@ -1058,8 +1302,7 @@ class SimpleYTDLPApp(tk.Tk):
     # Buttons and helpers
     # ------------------------------------------------------------------
     def check_app_updates(self) -> None:
-        self.check_app_button.configure(state="disabled")
-        self.status_var.set("Checking for app updates...")
+        self.show_banner("info", "Checking for app updates...")
 
         def check() -> None:
             try:
@@ -1094,65 +1337,44 @@ class SimpleYTDLPApp(tk.Tk):
         release_url = str(data.get("release_url") or APP_RELEASES_URL)
 
         if data.get("is_newer"):
-            self.status_var.set(f"App update available: {latest_version}.")
-            open_release = messagebox.askyesno(
-                APP_DISPLAY_NAME,
-                f"A newer version is available.\n\nInstalled: {APP_VERSION}\nLatest: {latest_version}\n\nOpen the download page?",
+            self.show_banner(
+                "info",
+                f"Version {latest_version} is available. You have version {APP_VERSION}.",
+                ("Open Download Page", lambda: webbrowser.open(release_url)),
             )
-            if open_release:
-                webbrowser.open(release_url)
             return
 
-        self.status_var.set("App is up to date.")
-        messagebox.showinfo(APP_DISPLAY_NAME, f"You are up to date.\n\nInstalled version: {APP_VERSION}")
+        self.show_banner("success", f"You have the latest version ({APP_VERSION}).")
 
     def check_update_downloader(self) -> None:
-        if self.find_yt_dlp() is None:
-            messagebox.showerror(
-                APP_DISPLAY_NAME,
-                "The bundled downloader was not found. Reinstall SimpleYTDLP or rebuild after running scripts\\get_dependencies.ps1.",
-            )
+        if self.worker and self.worker.is_alive():
+            self.show_banner("warning", "Wait for the current download to finish, then update the downloader.")
             return
+        if self.find_yt_dlp() is None:
+            self.show_banner("error", f"Part of the app is missing. Please install {APP_DISPLAY_NAME} again.")
+            return
+        self.show_banner("info", "Updating the downloader. This can take a minute...")
+        failed = (
+            "error",
+            "The downloader could not be updated. Check your internet connection and try again.",
+            ("Show Details", self.show_details),
+        )
 
         def update() -> None:
             self.message_queue.put(("log", "Checking for a downloader update..."))
             try:
-                result, yt_dlp = self.update_downloader_engine()
+                result, _path = self.update_downloader_engine()
                 output = (result.stdout or "") + (result.stderr or "")
                 self.message_queue.put(("log", output.strip() or "No updater output."))
                 if result.returncode == 0:
-                    self.message_queue.put(("status", "Downloader check complete."))
-                    self.message_queue.put(("info", f"Downloader check complete.\n\nUsing: {yt_dlp}"))
+                    self.message_queue.put(("banner", ("success", "The downloader is up to date.")))
                 else:
-                    self.message_queue.put(("status", "Downloader update failed. See Details."))
-                    self.message_queue.put(("error", "Downloader update failed. Open Details for the error."))
+                    self.message_queue.put(("banner", failed))
             except Exception as exc:
                 self.message_queue.put(("log", f"Updater error: {exc}"))
-                self.message_queue.put(("status", "Downloader update failed. See Details."))
-                self.message_queue.put(("error", f"Downloader update failed:\n\n{exc}"))
+                self.message_queue.put(("banner", failed))
 
         threading.Thread(target=update, daemon=True).start()
-
-    def open_save_folder(self) -> None:
-        self.open_path(Path(self.save_dir_var.get()).expanduser())
-
-    def open_last_file(self) -> None:
-        if self.last_completed_file and self.last_completed_file.exists():
-            self.open_path(self.last_completed_file)
-        else:
-            messagebox.showwarning(APP_DISPLAY_NAME, "No completed file is available yet.")
-
-    def open_selected_history(self) -> None:
-        selection = self.history_list.curselection()
-        if not selection:
-            messagebox.showwarning(APP_DISPLAY_NAME, "Please select a recent download first.")
-            return
-        entry = self.history_entries[selection[0]]
-        file_path = Path(entry.get("file_path", ""))
-        if file_path.exists():
-            self.open_path(file_path)
-        else:
-            messagebox.showwarning(APP_DISPLAY_NAME, "That file could not be found. It may have been moved or deleted.")
 
     def open_path(self, path: Path) -> None:
         try:
@@ -1180,10 +1402,6 @@ class SimpleYTDLPApp(tk.Tk):
         self.destroy()
 
     @staticmethod
-    def shorten(text: str, max_len: int) -> str:
-        return text if len(text) <= max_len else text[: max_len - 3] + "..."
-
-    @staticmethod
     def version_tuple(version: str) -> tuple[int, int, int]:
         parts = [int(part) for part in re.findall(r"\d+", version)[:3]]
         while len(parts) < 3:
@@ -1196,6 +1414,7 @@ class SimpleYTDLPApp(tk.Tk):
 
 
 def main() -> None:
+    enable_dpi_awareness()
     app = SimpleYTDLPApp()
     app.mainloop()
 
