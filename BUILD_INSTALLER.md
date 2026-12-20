@@ -34,7 +34,7 @@ Downloaded runtime tools are stored in `vendor\` and bundled into the GUI instal
 This script builds the Windows setup file and launches it. The setup file is created here:
 
 ```text
-installer\output\SimpleYTDLP_Setup_1.2.1.exe
+installer\output\SimpleYTDLP_Setup_1.2.2.exe
 ```
 
 ## What the installer does
@@ -97,8 +97,8 @@ The GUI installer bundles `vendor\yt-dlp.exe`, `vendor\deno.exe`, `vendor\ffmpeg
 5. Create and push a matching version tag:
 
 ```powershell
-git tag v1.2.1
-git push <remote> v1.2.1
+git tag v1.2.2
+git push <remote> v1.2.2
 ```
 
-GitHub Actions validates that `v1.2.1` matches `APP_VERSION = "1.2.1"`, runs the tests, builds the GUI installer, creates a GitHub Release, and attaches the setup file.
+GitHub Actions validates that `v1.2.2` matches `APP_VERSION = "1.2.2"`, runs the tests, builds the GUI installer, creates a GitHub Release, and attaches the setup file.

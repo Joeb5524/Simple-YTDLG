@@ -39,7 +39,7 @@ Install Python 3.11 or newer on Windows, then run these two scripts from the rep
 `install_gui.ps1` builds the GUI setup file and launches it. The setup file is created here:
 
 ```text
-installer\output\SimpleYTDLP_Setup_1.2.1.exe
+installer\output\SimpleYTDLP_Setup_1.2.2.exe
 ```
 
 The installer supports normal Windows install, upgrade, and uninstall behavior, including Add/Remove Programs, Start Menu shortcuts, an optional desktop shortcut, and launching the app after setup.
@@ -71,6 +71,17 @@ SimpleYTDLP/
 `installer\SimpleYTDLP.iss` is the installer definition used by `.\scripts\install_gui.ps1`.
 
 ## Release notes
+
+### 1.2.2
+
+- Cancelling a download, or closing the app, now actually stops it.
+- Failed downloads are shown as errors instead of "Download complete".
+- Downloading a link as audio no longer deletes a video already saved from it. Audio files now have `(audio)` in their name.
+- "Smaller file" now downloads a separate file, marked `(smaller)`, when the best version is already saved.
+- Checks that the save folder can be written to and explains permission problems ("Errno 13") in plain English.
+- A saved download is no longer reported as failed when the history file cannot be updated.
+- "Open Last File" and recent downloads work with accented folder names.
+- Uses the newest available copy of the downloader after an app upgrade.
 
 ### 1.2.1
 
