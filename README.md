@@ -12,18 +12,19 @@ The app intentionally hides advanced `yt-dlp` options such as format codes, cook
 
 ## Features
 
+- Three numbered steps, with the Start button and progress always on screen
+- Large text, high-contrast light and dark themes, and sharp text on scaled displays
 - Multi-link download queue
-- Large text and simple high-contrast layout
 - Defaults to the user's Downloads folder
-- Plain-English success and error messages
-- Progress bar and recent downloads list
+- Plain-English messages shown inside the window instead of pop-ups
+- Progress bar with time remaining, and one list of current and earlier downloads
 - Clipboard link detection
 - Cancel active download
 - Prevents accidental closing while a download is running
-- Dark mode toggle
+- **Menu** button for dark mode, updates and technical details
 - App update check that opens the latest GitHub Release
-- Optional details/log panel for troubleshooting
-- `Check / Update Downloader` button for the bundled downloader
+- Optional technical details panel for troubleshooting
+- `Update the downloader` menu item for the bundled downloader
 
 ## Install or update the GUI
 
@@ -39,7 +40,7 @@ Install Python 3.11 or newer on Windows, then run these two scripts from the rep
 `install_gui.ps1` builds the GUI setup file and launches it. The setup file is created here:
 
 ```text
-installer\output\SimpleYTDLP_Setup_1.2.2.exe
+installer\output\SimpleYTDLP_Setup_1.3.0.exe
 ```
 
 The installer supports normal Windows install, upgrade, and uninstall behavior, including Add/Remove Programs, Start Menu shortcuts, an optional desktop shortcut, and launching the app after setup.
@@ -52,6 +53,7 @@ See [BUILD_INSTALLER.md](BUILD_INSTALLER.md) for the packaging checklist and tro
 SimpleYTDLP/
 |-- simple_ytdlp/
 |   |-- app.py
+|   |-- theme.py
 |   `-- __main__.py
 |-- assets/
 |   `-- app.ico
@@ -71,6 +73,17 @@ SimpleYTDLP/
 `installer\SimpleYTDLP.iss` is the installer definition used by `.\scripts\install_gui.ps1`.
 
 ## Release notes
+
+### 1.3.0
+
+- New design: three numbered steps, with the Start button and progress always on screen.
+- Shows the video title and time remaining while downloading.
+- Current and earlier downloads share one list, with readable names and **Open** and **Show in Folder** buttons.
+- Results and errors appear inside the window in plain English instead of pop-ups.
+- Finished links are cleared automatically, and failed links stay ready to retry.
+- Sharper text on scaled displays, and better contrast in light and dark mode.
+- Dark mode, updates and technical details are now in the **Menu** button.
+- Links separated by commas are recognised, and a damaged history file no longer stops the app opening.
 
 ### 1.2.2
 

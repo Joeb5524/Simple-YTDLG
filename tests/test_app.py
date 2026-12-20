@@ -4,12 +4,25 @@ import queue
 import subprocess
 import sys
 import tempfile
+import tkinter as tk
 import unittest
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from simple_ytdlp.app import DownloadJob, SimpleYTDLPApp, check_folder_writable, stop_process_tree
+from simple_ytdlp.app import (
+    PROGRESS_RE,
+    URL_RE,
+    DownloadJob,
+    SimpleYTDLPApp,
+    check_folder_writable,
+    download_label,
+    friendly_date,
+    friendly_eta,
+    stop_process_tree,
+)
+from simple_ytdlp.theme import BANNER_KINDS, DARK, LIGHT, contrast_ratio
 
 
 class DownloaderTests(unittest.TestCase):
@@ -156,7 +169,7 @@ class DownloaderTests(unittest.TestCase):
     def test_failed_downloads_are_not_reported_as_complete(self) -> None:
         outcome, message = self.run_worker([1])
         self.assertEqual(outcome, "failed")
-        self.assertNotIn("complete", message.lower())
+        self.assertIn("did not work", message)
         self.assertIn("broken link", message)
 
         outcome, message = self.run_worker([0, 1])
@@ -168,7 +181,7 @@ class DownloaderTests(unittest.TestCase):
     def test_unwritable_history_does_not_fail_a_saved_download(self) -> None:
         outcome, message = self.run_worker([0], PermissionError(13, "Permission denied"))
         self.assertEqual(outcome, "success")
-        self.assertIn("1 of 1", message)
+        self.assertIn("ready", message)
 
     def test_permission_error_is_explained(self) -> None:
         error = "ERROR: unable to open for writing: [Errno 13] Permission denied: 'clip.mp4.part'"
@@ -197,6 +210,115 @@ class DownloaderTests(unittest.TestCase):
         finally:
             process.kill()
             process.stdout.close()
+
+
+class TextTests(unittest.TestCase):
+    def test_links_are_split_on_commas_and_lines(self) -> None:
+        text = "https://a.test/1,https://a.test/2, https://a.test/3;\nsee https://a.test/v?x=1,2&y=3"
+        self.assertEqual(
+            URL_RE.findall(text),
+            ["https://a.test/1", "https://a.test/2", "https://a.test/3", "https://a.test/v?x=1,2&y=3"],
+        )
+
+    def test_progress_line(self) -> None:
+        match = PROGRESS_RE.search("[download]  45.2% of  310.00MiB at    2.10MiB/s ETA 01:20")
+        self.assertEqual(match.groups(), ("45.2", "01:20"))
+        self.assertEqual(PROGRESS_RE.search("[download] 100% of 3.00MiB in 00:00:01").groups(), ("100", None))
+
+    def test_friendly_text(self) -> None:
+        self.assertEqual(friendly_eta("00:20"), "less than a minute left")
+        self.assertEqual(friendly_eta("01:05"), "about 2 minutes left")
+        self.assertEqual(friendly_eta("02:00:00"), "about 2 hours left")
+        self.assertEqual(friendly_eta("Unknown"), "")
+        today = date(2026, 1, 1)
+        self.assertEqual(friendly_date("2026-01-01 09:00:00", today), "Today")
+        self.assertEqual(friendly_date("2025-12-31 09:00:00", today), "Yesterday")
+        self.assertEqual(friendly_date("nonsense", today), "")
+
+    def test_download_labels(self) -> None:
+        self.assertEqual(download_label("", "My_video [a-1_b].mp4"), "My video")
+        self.assertEqual(download_label("", "My_video [ab] (audio) (smaller).mp3"), "My video (audio) (smaller)")
+        self.assertEqual(download_label("Gran's party", "Gran_s_party [ab] (audio).mp3"), "Gran's party (audio)")
+        self.assertEqual(download_label("Gran's party", "Gran_s_party [ab] (smaller).mp4"), "Gran's party (smaller)")
+
+    def test_text_is_readable_in_both_themes(self) -> None:
+        for name, c in (("light", LIGHT), ("dark", DARK)):
+            pairs = [("text", key) for key in ("window", "card", "field", "button", "button_hover", "accent_tint")]
+            pairs += [("subtle", "card"), ("subtle", "field"), ("ok_text", "card"), ("bad_text", "card")]
+            pairs += [("on_accent", key) for key in ("accent", "accent_hover", "danger", "danger_hover")]
+            pairs += [("text", f"{kind}_bg") for kind in BANNER_KINDS]
+            for foreground, background in pairs:
+                with self.subTest(theme=name, foreground=foreground, background=background):
+                    self.assertGreaterEqual(contrast_ratio(c[foreground], c[background]), 4.5)
+
+
+class WindowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        environment = patch.dict(os.environ, {"LOCALAPPDATA": directory.name, "HOME": directory.name})
+        environment.start()
+        self.addCleanup(environment.stop)
+        try:
+            self.app = SimpleYTDLPApp()
+        except tk.TclError as exc:
+            self.skipTest(f"No display available: {exc}")
+        self.addCleanup(self.app.destroy)
+        for pending in self.app.tk.splitlist(self.app.tk.call("after", "info")):
+            self.app.after_cancel(pending)
+
+    def assert_nothing_is_clipped(self) -> None:
+        self.app.update()
+        waiting = [self.app]
+        while waiting:
+            widget = waiting.pop()
+            waiting.extend(widget.winfo_children())
+            if widget.winfo_ismapped() and widget.winfo_class() in ("TButton", "TRadiobutton", "TMenubutton"):
+                label = str(widget.cget("text"))
+                self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth(), label)
+                self.assertGreaterEqual(widget.winfo_height(), widget.winfo_reqheight(), label)
+                bottom = widget.winfo_rooty() + widget.winfo_height()
+                self.assertLessEqual(bottom, self.app.winfo_rooty() + self.app.winfo_height(), label)
+
+    def test_smallest_window_shows_every_control_in_both_themes(self) -> None:
+        width, height = self.app.minsize()
+        self.app.geometry(f"{width}x{height}")
+        self.app.jobs = [DownloadJob("https://a.test/1", "video", "best")]
+        for dark in (False, True):
+            self.app.dark_mode_var.set(dark)
+            self.app.toggle_dark_mode()
+            for running in (False, True):
+                with self.subTest(dark=dark, running=running):
+                    self.app.set_running(running)
+                    self.app.show_banner("error", "Something went wrong.\nTry again.", ("Show Details", print))
+                    self.assert_nothing_is_clipped()
+                    line_height = self.app.url_text.dlineinfo("1.0")[3]
+                    self.assertGreaterEqual(self.app.url_text.winfo_height(), 2 * line_height)
+
+    def test_finishing_keeps_only_links_that_failed(self) -> None:
+        self.app.url_text.insert("1.0", "https://a.test/1\nhttps://a.test/2\n")
+        self.app.jobs = [
+            DownloadJob("https://a.test/1", "video", "best", "Complete", "One [1].mp4"),
+            DownloadJob("https://a.test/2", "video", "best", "Failed"),
+        ]
+        self.app.finish_downloads("partial", "1 of 2 downloads were saved.\n\nPrivate video.\n\nDetails: raw")
+        self.assertEqual(self.app.extract_urls(), ["https://a.test/2"])
+        self.assertEqual(self.app.banner_kind, "warning")
+        self.assertNotIn("raw", self.app.banner_message)
+
+    def test_progress_never_goes_backwards_within_a_download(self) -> None:
+        self.app.jobs = [DownloadJob(f"https://a.test/{n}", "video", "best") for n in range(2)]
+        self.app.refresh_downloads()
+        seen = []
+        for index, percent in ((0, 50.0), (0, 100.0), (0, 3.0), (1, None), (1, 40.0)):
+            self.app.show_progress(index, percent, "")
+            seen.append(self.app.progress_var.get())
+        self.assertEqual(seen, [25, 50, 50, 50, 70])
+
+    def test_damaged_history_is_ignored(self) -> None:
+        self.app.paths.history_file.write_text('["x", {"url": "https://a.test/1"}]', encoding="utf-8")
+        self.app.refresh_downloads()
+        self.assertEqual(len(self.app.downloads_tree.get_children()), 1)
 
 
 if __name__ == "__main__":
